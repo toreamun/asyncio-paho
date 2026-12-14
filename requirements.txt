@@ -1,3 +1,2 @@
-paho-mqtt
-pytest-asyncio
-paho-mqtt-stubs
+# Runtime dependencies (the same as install_requires in setup.py).
+paho-mqtt~=1.6
