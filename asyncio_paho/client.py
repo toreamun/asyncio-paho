@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import sys
 import time
@@ -460,7 +461,10 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         userdata: Any,
         sock: socket.socket,
     ) -> None:
-        self._event_loop.remove_reader(sock)
+        # A loop without add_reader() has nothing registered to remove, and
+        # usually no remove_reader() either.
+        with contextlib.suppress(NotImplementedError):
+            self._event_loop.remove_reader(sock)
         # Paho drops QoS 0 messages that were not sent, and sends QoS 1 and 2
         # messages again after a reconnect.
         self._fail_pending_publishes(
@@ -482,7 +486,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     def _on_socket_unregister_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
-        self._event_loop.remove_writer(sock)
+        with contextlib.suppress(NotImplementedError):  # See remove_reader above.
+            self._event_loop.remove_writer(sock)
         if self._user_on_socket_unregister_write:
             self._user_on_socket_unregister_write(client, userdata, sock)
 

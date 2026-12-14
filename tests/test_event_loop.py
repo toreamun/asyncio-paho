@@ -49,8 +49,9 @@ async def test_loop_without_add_reader_gives_clear_error(
     so this test covers the add_reader path on other platforms only.
     """
     loop = asyncio.get_running_loop()
-    monkeypatch.setattr(loop, "add_reader", _raise_not_implemented)
-    monkeypatch.setattr(loop, "add_writer", _raise_not_implemented)
+    # Like ProactorEventLoop, which inherits all four from AbstractEventLoop.
+    for name in ("add_reader", "add_writer", "remove_reader", "remove_writer"):
+        monkeypatch.setattr(loop, name, _raise_not_implemented)
 
     async with AsyncioPahoClient() as client:
         with pytest.raises(NotImplementedError, match="SelectorEventLoop"):
