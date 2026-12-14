@@ -88,7 +88,9 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self.on_socket_register_write = self._on_socket_register_write_asyncio
         self.on_socket_unregister_write = self._on_socket_unregister_write_asyncio
 
-    async def __aenter__(self) -> AsyncioPahoClient:
+    # typing_extensions.Self needs typing-extensions>=4, which paho-mqtt-stubs
+    # does not allow (it requires typing-extensions<4).
+    async def __aenter__(self) -> AsyncioPahoClient:  # noqa: PYI034
         """Enter contex."""
         return self
 
@@ -100,7 +102,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                 await self._loop_misc_task
             except asyncio.CancelledError:
                 return
-            except Exception as ex:  # pylint: disable=broad-except
+            except Exception as ex:  # noqa: BLE001 - __aexit__ must not raise during cleanup
                 self._log(paho.MQTT_LOG_WARNING, "Error from loop_misc: %s", ex)
 
     @property
@@ -332,7 +334,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                 self._log(paho.MQTT_LOG_DEBUG, "loop_misc task was done.")
             except asyncio.CancelledError:
                 pass  # Task cancellation should not be logged as an error.
-            except Exception as ex:  # pylint: disable=broad-except
+            except Exception as ex:  # noqa: BLE001 - log and restart the loop_misc task
                 self._log(
                     paho.MQTT_LOG_WARNING, "Exception raised by loop_misc task: %s", ex
                 )
@@ -436,7 +438,7 @@ class _Listeners:
             )
         except asyncio.CancelledError:
             pass  # Task cancellation should not be logged as an error.
-        except Exception:  # pylint: disable=broad-except
+        except Exception:  # noqa: BLE001 - a failing listener must not stop others
             self._log(
                 paho.MQTT_LOG_WARNING,
                 "Exception raised by %s callback task",
@@ -485,7 +487,7 @@ class _Listeners:
         self._client._connect_callback_ex = None  # pylint: disable=protected-access
         try:
             self._async_forwarder(_EventType.ON_CONNECT, *args)
-        except Exception as ex:  # pylint: disable=broad-except
+        except Exception as ex:  # noqa: BLE001 - re-raised by asyncio_connect
             self._client._connect_callback_ex = ex  # pylint: disable=protected-access
 
     def add_on_connect_fail(
