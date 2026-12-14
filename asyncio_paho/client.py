@@ -401,7 +401,9 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         or 2 message that was not acknowledged when the client disconnected or
         stopped reconnecting. QoS 1 and 2 messages are sent again after a
         reconnect. Also raises it at once after the client disconnected or
-        stopped reconnecting, until it connects again.
+        stopped reconnecting, until it connects again. As Paho's publish(),
+        raises RuntimeError if the client is not connected, and ValueError if
+        the message queue is full.
         """
         if self._stopped_reason is not None:
             raise AsyncioMqttPublishError(

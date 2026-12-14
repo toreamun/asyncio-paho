@@ -12,6 +12,7 @@ class DroppingProxy:
         self._target = (target_host, target_port)
         self._server: asyncio.AbstractServer | None = None
         self._writers: list[asyncio.StreamWriter] = []
+        self._handlers: set[asyncio.Task[None]] = set()
         self.port = 0
         # While true, data from the target is discarded, as if it never answered.
         self.discard_from_target = False
@@ -23,9 +24,15 @@ class DroppingProxy:
         self.port = self._server.sockets[0].getsockname()[1]
 
     async def close(self) -> None:
+        # A pipe that does not read would not see the dropped connection.
+        self.stop_reading_from_client = False
         self.drop()
         if self._server is not None:
             self._server.close()
+        # Let the handlers see the closed connections and end.
+        if self._handlers:
+            await asyncio.wait(self._handlers, timeout=5)
+        if self._server is not None:
             await self._server.wait_closed()
 
     def drop(self) -> None:
@@ -37,6 +44,10 @@ class DroppingProxy:
     async def _handle(
         self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
     ) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self._handlers.add(task)
+        task.add_done_callback(self._handlers.discard)
         self._writers.append(client_writer)
         try:
             target_reader, target_writer = await asyncio.open_connection(*self._target)

@@ -114,7 +114,7 @@ await client.asyncio_unsubscribe("mytopic")
 
 Paho does not send a subscribe or unsubscribe request again after a reconnect. If the connection is lost before the broker acknowledges the request, `asyncio_subscribe()` raises `AsyncioMqttSubscribeError` and `asyncio_unsubscribe()` raises `AsyncioMqttUnsubscribeError`. Both are subclasses of `RuntimeError`, and are also raised when the client disconnects or stops reconnecting while waiting. If the client is not connected when they are called, they return `(MQTT_ERR_NO_CONN, mid)` without waiting.
 
-If the broker stops answering while the connection stays open, `asyncio_subscribe()`, `asyncio_unsubscribe()` and `asyncio_publish()` wait until Paho's keepalive check closes the connection, which takes up to about two keepalive intervals. With a keepalive of 0, they can wait forever.
+If the broker stops answering while the connection stays open, `asyncio_subscribe()`, `asyncio_unsubscribe()` and `asyncio_publish()` wait until Paho's keepalive check closes the connection, which takes up to about two keepalive intervals, or until `disconnect()` closes it. With a keepalive of 0, they can wait until the client disconnects.
 
 ### asyncio_publish
 
