@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Coroutine
 from typing import Any
 
 import paho.mqtt.client as paho
@@ -181,15 +182,25 @@ async def test_async_connect_publish_subscribe_retained(caplog, protocol, qos):
         await client_retained.asyncio_publish(test_topic, None)
 
 
-@pytest.mark.asyncio
-async def test_connect_connection_refused(caplog):
+def _run_on_selector_loop(coro: Coroutine[Any, Any, None]) -> None:
+    """Run coro on a SelectorEventLoop, which the client needs on Windows."""
+    loop = asyncio.SelectorEventLoop()
+    try:
+        loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+def test_connect_connection_refused(caplog):
     """Test ConnectionRefusedError."""
     caplog.set_level(logging.DEBUG)
-    loop = asyncio.get_running_loop()
 
-    async with AsyncioPahoClient(loop=loop) as client:
-        with pytest.raises(ConnectionRefusedError):
-            await client.asyncio_connect("127.0.0.1", 1)
+    async def connect() -> None:
+        async with AsyncioPahoClient() as client:
+            with pytest.raises(ConnectionRefusedError):
+                await client.asyncio_connect("127.0.0.1", 1)
+
+    _run_on_selector_loop(connect())
 
 
 @pytest.mark.asyncio

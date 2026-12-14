@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from enum import Enum, auto
@@ -20,6 +21,16 @@ CONNECTION_ERROR_CODES = {
     4: "Connection refused - bad username or password",
     5: "Connection refused - not authorised",
 }
+
+
+EVENT_LOOP_NOT_SUPPORTED = (
+    "AsyncioPahoClient needs an event loop that supports add_reader() and "
+    "add_writer(), such as asyncio.SelectorEventLoop. The default event loop on "
+    "Windows (ProactorEventLoop) does not. On Python 3.12 and later, use "
+    "asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop). On older "
+    "versions, call asyncio.set_event_loop_policy("
+    "asyncio.WindowsSelectorEventLoopPolicy()) before asyncio.run()."
+)
 
 
 def connect_result_code_to_exception(result_code: int) -> AsyncioMqttConnectError:
@@ -76,6 +87,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._reconnect_on_failure = reconnect_on_failure
         self._is_disconnecting = False
         self._is_connect_async = False
+        self._socket_registration_failed = False
         self._connect_ex: Exception | None = None
         self._connect_callback_ex: Exception | None = None
         self._loop_misc_task: asyncio.Task[None] | None = None
@@ -123,6 +135,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
         This is a non-blocking connect call that can be used to provide very quick start.
         """
+        self._check_event_loop_supported()
         self._is_connect_async = True
         self._ensure_loop_misc_started()  # loop must be started for connect to proceed
         super().connect_async(
@@ -289,7 +302,15 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     def _on_socket_open_asyncio(
         self, client: paho.Client, _: Any, sock: socket.socket | Any
     ) -> None:
-        self._event_loop.add_reader(sock, client.loop_read)
+        try:
+            self._event_loop.add_reader(sock, client.loop_read)
+        except NotImplementedError as ex:
+            # Close the socket, so that a later disconnect() has nothing to
+            # register with the event loop and the socket does not leak.
+            self._socket_registration_failed = True
+            sock.close()
+            raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
+        self._socket_registration_failed = False
         # When transport="websockets", sock is WebsocketWrapper which has no setsockopt:
         if isinstance(sock, socket.socket):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
@@ -306,12 +327,24 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     def _on_socket_register_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
-        self._event_loop.add_writer(sock, client.loop_write)
+        if self._socket_registration_failed:
+            return  # The socket was closed when add_reader failed.
+        try:
+            self._event_loop.add_writer(sock, client.loop_write)
+        except NotImplementedError as ex:
+            raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
 
     def _on_socket_unregister_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
         self._event_loop.remove_writer(sock)
+
+    def _check_event_loop_supported(self) -> None:
+        """Fail early on the Windows ProactorEventLoop."""
+        if sys.platform == "win32" and isinstance(
+            self._event_loop, asyncio.ProactorEventLoop
+        ):
+            raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED)
 
     def _ensure_loop_misc_started(self) -> None:
         if self._loop_misc_task is None:

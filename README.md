@@ -55,6 +55,21 @@ async with AsyncioPahoClient() as client:
     # do mqtt stuff - client.Disconnect() is called when exiting context.
 ```
 
+### Windows
+
+The client needs an event loop that supports `add_reader()` and `add_writer()`. The default event loop on Windows, `ProactorEventLoop`, does not, and the client raises `NotImplementedError` when it is used. Use `SelectorEventLoop` instead. On Python 3.12 and later:
+
+```python
+asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+```
+
+On older Python versions, set the event loop policy before calling `asyncio.run()`:
+
+```python
+asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+asyncio.run(main())
+```
+
 ## Extensions
 
 The client has some additional async features (functions prefixed with `asyncio_`).
