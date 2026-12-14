@@ -208,15 +208,30 @@ def test_connect_connection_refused(caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.broker
-async def test_connect_not_authorised(caplog):
-    """Test AsyncioMqttAuthError."""
-    caplog.set_level(logging.DEBUG)
-    loop = asyncio.get_running_loop()
-
-    async with AsyncioPahoClient(loop=loop) as client:
-        client.username_pw_set("unknown_username", "")
-        with pytest.raises(AsyncioMqttAuthError):
+@pytest.mark.parametrize("protocol", [paho.MQTTv311, paho.MQTTv5])
+async def test_connect_not_authorised(protocol):
+    """A rejected username or password raises AsyncioMqttAuthError."""
+    async with AsyncioPahoClient(protocol=protocol) as client:
+        client.username_pw_set("test-user", "wrong-password")
+        with pytest.raises(AsyncioMqttAuthError) as excinfo:
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT_AUTH)
+
+    # Bad username or password, or not authorised. Mosquitto answers the latter.
+    auth_codes = {4, 5} if protocol == paho.MQTTv311 else {134, 135}
+    assert excinfo.value.result_code in auth_codes
+    assert isinstance(excinfo.value.result_code, int)
+    assert "auth" in str(excinfo.value).lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+@pytest.mark.parametrize("protocol", [paho.MQTTv311, paho.MQTTv5])
+async def test_connect_authorised(protocol):
+    """The right username and password connect."""
+    async with AsyncioPahoClient(protocol=protocol) as client:
+        client.username_pw_set("test-user", "test-password")
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT_AUTH)
+        assert client.is_connected()
 
 
 async def _wait_until(predicate: Callable[[], bool], timeout: float = 5) -> None:

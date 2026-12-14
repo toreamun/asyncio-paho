@@ -35,22 +35,45 @@ EVENT_LOOP_NOT_SUPPORTED = (
 )
 
 
-def connect_result_code_to_exception(result_code: int) -> AsyncioMqttConnectError:
-    """Create exception from connect result code."""
-    if result_code in {4, 5}:
+# Bad username or password, and not authorised, in MQTT 3.1.1 and in MQTT 5.
+AUTH_ERROR_CODES = {4, 5, 134, 135}
+
+
+def connect_result_code_to_exception(
+    result_code: int | paho.ReasonCodes,
+) -> AsyncioMqttConnectError:
+    """Create exception from connect result code.
+
+    The result code is an int in MQTT 3.1.1 and a ReasonCodes in MQTT 5.
+    """
+    if _result_code_value(result_code) in AUTH_ERROR_CODES:
         return AsyncioMqttAuthError(result_code)
     return AsyncioMqttConnectError(result_code)
+
+
+def _result_code_value(result_code: int | paho.ReasonCodes) -> int:
+    # ReasonCodes is not hashable, so compare its int value.
+    if isinstance(result_code, paho.ReasonCodes):
+        return int(result_code.value)
+    return int(result_code)
 
 
 class AsyncioMqttConnectError(MQTTException):  # type: ignore
     """MQTT connect error."""
 
-    def __init__(self, result_code: int):
-        """Initialize AsyncioMqttConnectError."""
-        self.result_code = result_code
-        self.message = CONNECTION_ERROR_CODES.get(
-            result_code, paho.error_string(result_code)
-        )
+    def __init__(self, result_code: int | paho.ReasonCodes):
+        """Initialize AsyncioMqttConnectError.
+
+        result_code is the int result code (MQTT 3.1.1) or the ReasonCodes
+        (MQTT 5) of the CONNACK. It is kept as an int in self.result_code.
+        """
+        self.result_code = _result_code_value(result_code)
+        if isinstance(result_code, paho.ReasonCodes):
+            self.message = f"Connection refused - {result_code}"
+        else:
+            self.message = CONNECTION_ERROR_CODES.get(
+                self.result_code, paho.error_string(self.result_code)
+            )
         super().__init__(self.message)
 
     def __str__(self) -> str:
