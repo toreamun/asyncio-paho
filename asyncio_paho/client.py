@@ -278,18 +278,16 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     async def asyncio_unsubscribe(
         self,
-        topic: str | Tuple[str],
+        topic: str | list[str],
         properties: paho.Properties | None = None,
-    ) -> Optional[Tuple[int, int]]:
+    ) -> tuple[int, int] | None:
         """Unsubscribe the client from one or more topics."""
         unsubscribed_future = self._event_loop.create_future()
         result: tuple[int, int]
 
         async def on_unsubscribe(*args: Any) -> None:
-            # pylint: disable=unused-argument
             nonlocal result
-            print("on_unsubscribe", args, result)
-            if result[1] == args[2]:
+            if result[1] == args[2]:  # mid should match
                 nonlocal unsubscribed_future
                 unsubscribed_future.set_result(None)
 
@@ -603,22 +601,29 @@ class _Listeners:
 
         paho.Client.on_subscribe.fset(self._client, forwarder)
         return self._add_async_listener(_EventType.ON_SUBSCRIBE, callback, is_high_pri)
-    
+
     def add_on_unsubscribe(
         self,
-        callback: Callable[[paho.Client, Any, int, tuple[int, ...]], Awaitable[None]]
+        callback: Callable[[paho.Client, Any, int], Awaitable[None]]
         | Callable[
-            [paho.Client, Any, int, list[int], paho.Properties], Awaitable[None]
+            [paho.Client, Any, int, paho.Properties, Any],
+            Awaitable[None],
         ],
         is_high_pri: bool = False,
     ) -> Callable[[], None]:
-        """Add on_unsubscribe async listener."""
+        """Add on_unsubscribe async listener.
+
+        MQTT v3 callbacks get (client, userdata, mid), MQTT v5 callbacks also
+        get properties and reason codes.
+        """
 
         def forwarder(*args: Any) -> None:
             self._async_forwarder(_EventType.ON_UNSUBSCRIBE, *args)
 
         paho.Client.on_unsubscribe.fset(self._client, forwarder)
-        return self._add_async_listener(_EventType.ON_UNSUBSCRIBE, callback, is_high_pri)
+        return self._add_async_listener(
+            _EventType.ON_UNSUBSCRIBE, callback, is_high_pri
+        )
 
     def add_on_publish(
         self,

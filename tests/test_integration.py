@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 import paho.mqtt.client as paho
@@ -214,3 +214,62 @@ async def test_connect_not_authorised(caplog):
         client.username_pw_set("unknown_username", "")
         with pytest.raises(AsyncioMqttAuthError):
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT_AUTH)
+
+
+async def _wait_until(predicate: Callable[[], bool], timeout: float = 5) -> None:
+    """Wait until predicate() is true, or fail after timeout seconds."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            pytest.fail("Timed out waiting for condition")
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+@pytest.mark.parametrize("protocol", [paho.MQTTv311, paho.MQTTv5])
+async def test_asyncio_unsubscribe(capsys, protocol):
+    """asyncio_unsubscribe waits for UNSUBACK, and no messages arrive after it."""
+    test_topic = f"{TOPIC}/{uuid.uuid4()}"
+    received: list[bytes] = []
+    unsubscribed_mids: list[int] = []
+
+    async def on_message_async(client, userdata, msg: paho.MQTTMessage):
+        received.append(msg.payload)
+
+    async def on_unsubscribe_async(client, userdata, mid, *args):
+        unsubscribed_mids.append(mid)
+
+    async with AsyncioPahoClient(protocol=protocol) as client:
+        client.asyncio_listeners.add_on_message(on_message_async)
+        client.asyncio_listeners.add_on_unsubscribe(on_unsubscribe_async)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_subscribe(test_topic, qos=1)
+        await client.asyncio_publish(test_topic, "before", qos=1)
+        await _wait_until(lambda: received == [b"before"])
+
+        result = await client.asyncio_unsubscribe(test_topic)
+        assert result is not None
+        assert result[0] == paho.MQTT_ERR_SUCCESS
+        await _wait_until(lambda: unsubscribed_mids == [result[1]])
+
+        await client.asyncio_publish(test_topic, "after", qos=1)
+        await asyncio.sleep(0.5)  # Give a stray message time to arrive.
+
+    assert received == [b"before"]
+    # The library must not write to stdout.
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_unsubscribe_list_of_topics():
+    """asyncio_unsubscribe accepts a list of topics, like Paho's unsubscribe."""
+    topics = [f"{TOPIC}/{uuid.uuid4()}", f"{TOPIC}/{uuid.uuid4()}"]
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_subscribe([(topic, 0) for topic in topics])
+        result = await client.asyncio_unsubscribe(topics)
+        assert result is not None
+        assert result[0] == paho.MQTT_ERR_SUCCESS

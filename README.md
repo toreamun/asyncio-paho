@@ -102,6 +102,14 @@ async with AsyncioPahoClient() as client:
     await client.asyncio_connect("mqtt.eclipseprojects.io")
 ```
 
+### asyncio_unsubscribe
+
+Like `asyncio_subscribe()`, `asyncio_unsubscribe()` unsubscribes from one topic or a list of topics and waits for the broker to acknowledge it.
+
+```python
+await client.asyncio_unsubscribe("mytopic")
+```
+
 ### Callbacks
 
 Paho has a lot of callbacks. Async alternatives have been added for some of them, but they are mutally exclusive (you have to pick sync or async for eatch callback type). Multiple async listeners can be added to the same event, and a function handle to unsubscribe is returned when adding.
@@ -113,6 +121,7 @@ Paho has a lot of callbacks. Async alternatives have been added for some of them
 | [on_message](https://github.com/eclipse/paho.mqtt.python#on_message)                     | asyncio_listeners.add_on_message()       | a message has been received on a topic that the client subscribes to                            |
 | [message_callback_add](https://github.com/eclipse/paho.mqtt.python#message_callback_add) | asyncio_listeners.message_callback_add() | a message has been received on a topic for specific subscription filters                        |
 | [on_subscribe](https://github.com/eclipse/paho.mqtt.python#on_subscribe)                 | asyncio_listeners.add_on_subscribe()     | the broker responds to a subscribe request                                                      |
+| [on_unsubscribe](https://github.com/eclipse/paho.mqtt.python#on_unsubscribe)             | asyncio_listeners.add_on_unsubscribe()   | the broker responds to an unsubscribe request                                                   |
 | [on_publish](https://github.com/eclipse/paho.mqtt.python#on_publish)                     | asyncio_listeners.add_on_publish()       | a message that was to be sent using the publish() call has completed transmission to the broker |
 
 ```python
