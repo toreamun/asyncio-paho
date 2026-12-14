@@ -118,15 +118,17 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         return self
 
     async def __aexit__(self, *args: object, **kwargs: Any) -> None:
-        """Exit context."""
+        """Exit context.
+
+        Disconnect, and wait for the network loop task and for the listener
+        tasks that were started for events received before the disconnect.
+        """
+        loop_misc_task = self._loop_misc_task
         self.disconnect()
-        if self._loop_misc_task:
-            try:
-                await self._loop_misc_task
-            except asyncio.CancelledError:
-                return
-            except Exception as ex:  # noqa: BLE001 - __aexit__ must not raise during cleanup
-                self._log(paho.MQTT_LOG_WARNING, "Error from loop_misc: %s", ex)
+        if loop_misc_task:
+            # The task logs its own exception, see _on_loop_misc_done.
+            await asyncio.gather(loop_misc_task, return_exceptions=True)
+        await self._asyncio_listeners._wait_for_tasks()
 
     # Paho calls its socket callbacks through the on_socket_* properties. The
     # client needs them to register the socket with the event loop, so the
@@ -432,19 +434,28 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     def _ensure_loop_misc_started(self) -> None:
         if self._loop_misc_task is None:
-            self._loop_misc_task = self._event_loop.create_task(self._loop_misc())
+            self._loop_misc_task = self._start_loop_misc()
 
         if self._loop_misc_task.done():
-            try:
-                self._loop_misc_task.result()
-                self._log(paho.MQTT_LOG_DEBUG, "loop_misc task was done.")
-            except asyncio.CancelledError:
-                pass  # Task cancellation should not be logged as an error.
-            except Exception as ex:  # noqa: BLE001 - log and restart the loop_misc task
-                self._log(
-                    paho.MQTT_LOG_WARNING, "Exception raised by loop_misc task: %s", ex
-                )
-            self._loop_misc_task = self._event_loop.create_task(self._loop_misc())
+            self._log(paho.MQTT_LOG_DEBUG, "loop_misc task was done.")
+            self._loop_misc_task = self._start_loop_misc()
+
+    def _start_loop_misc(self) -> asyncio.Task[None]:
+        task = self._event_loop.create_task(self._loop_misc())
+        task.add_done_callback(self._on_loop_misc_done)
+        return task
+
+    def _on_loop_misc_done(self, task: asyncio.Task[None]) -> None:
+        # Retrieve the exception, so that asyncio does not report it as never
+        # retrieved. A failed connect is also reported through on_connect_fail
+        # and asyncio_connect.
+        if task.cancelled():
+            return
+        ex = task.exception()
+        if ex is not None:
+            self._log(
+                paho.MQTT_LOG_WARNING, "Exception raised by loop_misc task: %r", ex
+            )
 
     async def _loop_misc(self) -> None:
         try:
@@ -542,6 +553,24 @@ class _Listeners:
         self._event_loop = loop
         self._async_listeners: dict[_EventType, list[Any]] = {}
         self._log = log
+        # Keep references to running listener tasks. The event loop only keeps
+        # weak references, and the client waits for them on exit.
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def _start_task(self, coro: Any, name: str) -> None:
+        task = self._event_loop.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._handle_callback_result)
+
+    async def _wait_for_tasks(self) -> None:
+        # A listener task may start more listener tasks, so repeat until none
+        # are left. Wait only for tasks that are not done: a done task stays in
+        # the set until its done callbacks run, and gather() of done tasks does
+        # not yield to the event loop on Python 3.12 and later. Exceptions are
+        # logged by _handle_callback_result.
+        while pending := [task for task in self._tasks if not task.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _handle_callback_result(self, task: asyncio.Task[None]) -> None:
         try:
@@ -551,11 +580,12 @@ class _Listeners:
             )
         except asyncio.CancelledError:
             pass  # Task cancellation should not be logged as an error.
-        except Exception:  # noqa: BLE001 - a failing listener must not stop others
+        except Exception as ex:  # noqa: BLE001 - a failing listener must not stop others
             self._log(
                 paho.MQTT_LOG_WARNING,
-                "Exception raised by %s callback task",
+                "Exception raised by %s callback task: %r",
                 task.get_name(),
+                ex,
             )
 
     def _get_async_listeners(self, event_type: _EventType) -> list[Any]:
@@ -579,9 +609,7 @@ class _Listeners:
     def _async_forwarder(self, event_type: _EventType, *args: Any) -> None:
         async_listeners = self._get_async_listeners(event_type)
         for listener in async_listeners:
-            self._event_loop.create_task(
-                listener(*args), name=event_type.name
-            ).add_done_callback(self._handle_callback_result)
+            self._start_task(listener(*args), event_type.name)
 
     def add_on_connect(
         self,
@@ -641,9 +669,7 @@ class _Listeners:
         """Register an async message callback for a specific topic."""
 
         def forwarder(*args: Any) -> None:
-            self._event_loop.create_task(
-                callback(*args), name="message_callback"
-            ).add_done_callback(self._handle_callback_result)
+            self._start_task(callback(*args), "message_callback")
 
         self._client.message_callback_add(sub, forwarder)
 

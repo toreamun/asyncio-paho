@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import socket
 import uuid
@@ -351,3 +352,78 @@ async def test_user_socket_callbacks_are_chained():
         other.close()
 
     assert calls == ["write", "unwrite", "close"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exit_waits_for_listener_tasks():
+    """Listener tasks for received messages run to completion before exit."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    received = asyncio.Event()
+    handled: list[bytes] = []
+
+    async def on_message_fast(_client: Any, _userdata: Any, msg: Any) -> None:
+        received.set()
+
+    async def on_message_slow(_client: Any, _userdata: Any, msg: Any) -> None:
+        await asyncio.sleep(0.2)
+        handled.append(msg.payload)
+
+    async with AsyncioPahoClient() as client:
+        client.asyncio_listeners.add_on_message(on_message_fast)
+        client.asyncio_listeners.add_on_message(on_message_slow)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_subscribe(topic, qos=1)
+        await client.asyncio_publish(topic, b"payload", qos=1)
+        await asyncio.wait_for(received.wait(), 5)
+
+    assert handled == [b"payload"]
+
+
+async def test_failed_connect_leaves_no_unretrieved_task_exception():
+    """A client dropped after a failed connect_async logs no task exception.
+
+    The failure is reported through on_connect_fail. The network loop task must
+    not also end with an exception that asyncio reports as never retrieved.
+    """
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+    with socket.socket() as sock:  # Find a port where nobody listens.
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    failed = asyncio.Event()
+    try:
+        client = AsyncioPahoClient()
+        client.on_connect_fail = lambda _client, _userdata: failed.set()
+        client.connect_async("127.0.0.1", port)
+        await asyncio.wait_for(failed.wait(), 5)
+        await asyncio.sleep(0)
+        del client  # Dropped without disconnect(), as after a lost connection.
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+
+    assert loop_errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_listener_exception_is_logged():
+    """The log tells which exception a failing listener raised."""
+    logs: list[str] = []
+    failed = asyncio.Event()
+
+    async def on_connect_async(*args: Any) -> None:
+        failed.set()
+        raise ValueError("listener failure")
+
+    async with AsyncioPahoClient() as client:
+        client.on_log = lambda _c, _u, _level, buf: logs.append(buf)
+        client.asyncio_listeners.add_on_connect(on_connect_async)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await asyncio.wait_for(failed.wait(), 5)
+        await asyncio.sleep(0)
+
+    assert any("listener failure" in line for line in logs), logs
