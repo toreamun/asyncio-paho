@@ -1061,3 +1061,29 @@ async def test_calls_pending_at_disconnect_fail_when_connecting_again():
     for task in (qos1, qos0):
         assert isinstance(task.exception(), AsyncioMqttPublishError)
         assert "disconnected" in str(task.exception())
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_blocking_connect_opens_one_connection():
+    """Paho's blocking connect() opens one connection, not two."""
+    opened: list[Any] = []
+    async with AsyncioPahoClient() as client:
+        client.on_socket_open = lambda c, u, sock: opened.append(sock)
+        assert client.connect(MQTT_HOST, MQTT_PORT) == paho.MQTT_ERR_SUCCESS
+        await _wait_until(client.is_connected)
+        await asyncio.sleep(0.5)  # The network loop task has run.
+        assert client.is_connected()
+    assert len(opened) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_blocking_connect_does_not_retry_in_background():
+    """A connect() that raises leaves no network loop task that connects."""
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    async with AsyncioPahoClient() as client:
+        with pytest.raises(OSError):
+            client.connect("127.0.0.1", port)
+        assert client._loop_misc_task is None

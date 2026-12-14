@@ -154,6 +154,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._reconnect_on_failure = reconnect_on_failure
         self._is_disconnecting = False
         self._is_connect_async = False
+        self._is_blocking_connect = False
         self._connect_ex: Exception | None = None
         self._loop_misc_task: asyncio.Task[None] | None = None
         # Why the client will not deliver anything until it connects again:
@@ -257,11 +258,44 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         """
         self._check_event_loop_supported()
         self._start_delivering()
-        self._is_connect_async = True
+        # Paho's connect() connects itself, after it calls connect_async().
+        self._is_connect_async = not self._is_blocking_connect
         self._ensure_loop_misc_started()  # loop must be started for connect to proceed
         super().connect_async(
             host, port, keepalive, bind_address, bind_port, clean_start, properties
         )
+
+    def connect(
+        self,
+        host: str,
+        port: int = 1883,
+        keepalive: int = 60,
+        bind_address: str = "",
+        bind_port: int = 0,
+        clean_start: bool | int = paho.MQTT_CLEAN_START_FIRST_ONLY,
+        properties: paho.Properties | None = None,
+    ) -> int:
+        """Connect to a remote broker. This blocks until the socket is open.
+
+        Prefer connect_async() or asyncio_connect(). See Paho Client.
+        """
+        self._is_blocking_connect = True
+        try:
+            result: int = super().connect(
+                host, port, keepalive, bind_address, bind_port, clean_start, properties
+            )
+        except BaseException:
+            # As with Paho, a failed connect() does not connect in the background,
+            # so calls still waiting for a reconnect fail.
+            if self._loop_misc_task is not None:
+                self._loop_misc_task.cancel()
+                self._loop_misc_task = None
+            self._stopped_reason = "the connection failed"
+            self._fail_pending(self._stopped_reason)
+            raise
+        finally:
+            self._is_blocking_connect = False
+        return result
 
     def disconnect(
         self,
