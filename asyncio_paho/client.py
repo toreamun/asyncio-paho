@@ -7,7 +7,7 @@ import socket
 import time
 from collections.abc import Awaitable, Callable
 from enum import Enum, auto
-from typing import Any, Coroutine, Generator, List, Optional, Tuple, Union
+from typing import Any, Coroutine, Generator, List, Union
 
 import paho.mqtt.client as paho
 from paho.mqtt import MQTTException
@@ -61,7 +61,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         protocol: int = paho.MQTTv311,
         transport: str = "tcp",
         reconnect_on_failure: bool = True,
-        loop: Optional[asyncio.AbstractEventLoop] = None,
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         # pylint: disable=too-many-arguments
         """Initialize AsyncioPahoClient. See Paho Client for documentation."""
@@ -92,7 +92,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         """Enter contex."""
         return self
 
-    async def __aexit__(self, *args: Any, **kwargs: Any) -> None:
+    async def __aexit__(self, *args: object, **kwargs: Any) -> None:
         """Exit context."""
         self.disconnect()
         if self._loop_misc_task:
@@ -153,7 +153,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         clean_start: bool | int = paho.MQTT_CLEAN_START_FIRST_ONLY,
         properties: paho.Properties | None = None,
         ignore_connect_error: bool = False,
-    ) -> Optional[Any]:
+    ) -> Any | None:
         # pylint: disable=too-many-arguments
         """Connect to a remote broker asynchronously and return when done."""
         connect_future: asyncio.Future[int] = self._event_loop.create_future()
@@ -168,10 +168,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._asyncio_listeners._on_connect_fail_forwarder,  # pylint: disable=protected-access
         ):
             raise RuntimeError(
-                (
-                    "async_connect cannot be used when on_connect or on_connect_fail is set. "
-                    "Use asyncio_listeners instead of setting on_connect."
-                )
+                "async_connect cannot be used when on_connect or on_connect_fail is set. "
+                "Use asyncio_listeners instead of setting on_connect."
             )
 
         async def connect_callback(*args: Any) -> None:
@@ -241,11 +239,11 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     async def asyncio_subscribe(
         self,
-        topic: str | Tuple[Union[str, List[TopicList], Any] | TopicList],
+        topic: str | tuple[str | list[TopicList] | Any | TopicList],
         qos: int = 0,
         options: paho.SubscribeOptions | None = None,
         properties: paho.Properties | None = None,
-    ) -> Optional[Tuple[int, int]]:
+    ) -> tuple[int, int] | None:
         """Subscribe the client to one or more topics."""
         subscribed_future = self._event_loop.create_future()
         result: tuple[int, int]
@@ -295,7 +293,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         )
 
     def _on_socket_open_asyncio(
-        self, client: paho.Client, _: Any, sock: Union[socket.socket, Any]
+        self, client: paho.Client, _: Any, sock: socket.socket | Any
     ) -> None:
         self._event_loop.add_reader(sock, client.loop_read)
         # When transport="websockets", sock is WebsocketWrapper which has no setsockopt:
@@ -427,7 +425,7 @@ class _Listeners:
     ) -> None:
         self._client = client
         self._event_loop = loop
-        self._async_listeners: dict[_EventType, List[Any]] = {}
+        self._async_listeners: dict[_EventType, list[Any]] = {}
         self._log = log
 
     def _handle_callback_result(self, task: asyncio.Task[None]) -> None:
@@ -445,7 +443,7 @@ class _Listeners:
                 task.get_name(),
             )
 
-    def _get_async_listeners(self, event_type: _EventType) -> List[Any]:
+    def _get_async_listeners(self, event_type: _EventType) -> list[Any]:
         return self._async_listeners.setdefault(event_type, [])
 
     def _add_async_listener(
@@ -522,7 +520,7 @@ class _Listeners:
         sub: str,
         callback: Callable[
             [paho.Client, Any, paho.MQTTMessage],
-            Union[Coroutine[Any, Any, None], Generator[Any, None, None]],
+            Coroutine[Any, Any, None] | Generator[Any, None, None],
         ],
     ) -> None:
         """Register an async message callback for a specific topic."""

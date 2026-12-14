@@ -9,6 +9,7 @@ from typing import Any
 
 import paho.mqtt.client as paho
 import pytest
+
 from asyncio_paho import AsyncioPahoClient
 from asyncio_paho.client import AsyncioMqttAuthError
 
@@ -57,7 +58,7 @@ async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, 
 
     def on_message(client, userdata, msg: paho.MQTTMessage):
         # pylint: disable=unused-argument
-        print(f"Received from {msg.topic}: {str(msg.payload)}")
+        print(f"Received from {msg.topic}: {msg.payload!s}")
         done_future.set_result(msg.payload)
 
     def on_log(client, userdata, level, buf):
@@ -124,7 +125,7 @@ async def test_async_connect_publish_subscribe(
 
     async def on_message_async(client, userdata, msg: paho.MQTTMessage):
         # pylint: disable=unused-argument
-        print(f"Received from {msg.topic}: {str(msg.payload)}")
+        print(f"Received from {msg.topic}: {msg.payload!s}")
         nonlocal received_future
         received_future.set_result(msg)
 
@@ -167,7 +168,7 @@ async def test_async_connect_publish_subscribe_retained(
 
     async def on_message_async(client, userdata, msg: paho.MQTTMessage):
         # pylint: disable=unused-argument
-        print(f"Received from {msg.topic}: {str(msg.payload)}")
+        print(f"Received from {msg.topic}: {msg.payload!s}")
         nonlocal received_future
         received_future.set_result(msg)
 
