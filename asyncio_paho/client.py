@@ -255,9 +255,13 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         properties: paho.Properties | None = None,
     ) -> int:
         """Disconnect a connected client from the broker."""
-        result: int = super().disconnect(reasoncode, properties)
         self._is_disconnecting = True
-        self._fail_pending("the client disconnected", only_qos0=False)
+        result: int = super().disconnect(reasoncode, properties)
+        # With a socket, Paho first sends what is queued, then DISCONNECT, and
+        # then closes the socket: what is not confirmed by then fails when it
+        # closes. Without a socket, nothing more will be confirmed.
+        if self._sock is None:  # type: ignore[attr-defined]
+            self._fail_pending("the client disconnected", only_qos0=False)
         if self._loop_misc_task:
             self._loop_misc_task.cancel()
             self._loop_misc_task = None
@@ -512,11 +516,14 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # usually no remove_reader() either.
         with contextlib.suppress(NotImplementedError):
             self._event_loop.remove_reader(sock)
-        # Paho drops QoS 0 messages that were not sent, and sends QoS 1 and 2
-        # messages again after a reconnect.
-        self._fail_pending(
-            "the connection was lost", only_qos0=self._reconnect_on_failure
-        )
+        if self._is_disconnecting:
+            self._fail_pending("the client disconnected", only_qos0=False)
+        else:
+            # Paho drops QoS 0 messages that were not sent, and sends QoS 1 and
+            # 2 messages again after a reconnect.
+            self._fail_pending(
+                "the connection was lost", only_qos0=self._reconnect_on_failure
+            )
         if self._user_on_socket_close:
             self._user_on_socket_close(client, userdata, sock)
 

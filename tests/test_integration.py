@@ -709,3 +709,68 @@ async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog)
     assert any("DISCONNECT" in line and "timeout" in line.lower() for line in logs), (
         logs
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exit_succeeds_queued_qos0_publishes_that_are_sent():
+    """QoS 0 messages sent while exit flushes the queue are published."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    received: list[bytes] = []
+    async with AsyncioPahoClient() as subscriber:
+
+        async def on_message_async(_client: Any, _userdata: Any, msg: Any) -> None:
+            received.append(msg.payload)
+
+        subscriber.asyncio_listeners.add_on_message(on_message_async)
+        await subscriber.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await subscriber.asyncio_subscribe(topic, qos=1)
+
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            tasks = [
+                asyncio.create_task(client.asyncio_publish(topic, b"x" * 20000, qos=0))
+                for _ in range(5)
+            ]
+            await asyncio.sleep(0)  # The messages are queued, not yet sent.
+
+        await _wait_until(lambda: len(received) == 5)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(isinstance(result, int) for result in results), results
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_publish_while_exit_waits_for_socket_does_not_hang(monkeypatch):
+    """A QoS 1 publish started while exit waits for the socket to close raises.
+
+    A listener still running when exit starts can call asyncio_publish after
+    the disconnect. The client must not wait for a reconnect that will not come.
+    """
+    monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    late_publish: list[asyncio.Task[int]] = []
+
+    async def publish_during_exit(client: AsyncioPahoClient) -> None:
+        await _wait_until(lambda: client._is_disconnecting)
+        late_publish.append(
+            asyncio.create_task(
+                client.asyncio_publish("asyncio-paho/test", b"late", qos=1)
+            )
+        )
+
+    try:
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.stop_reading_from_client = True  # The socket closes slowly.
+            for _ in range(200):
+                client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
+            waiter = asyncio.create_task(publish_during_exit(client))
+        await waiter
+        done, _ = await asyncio.wait(late_publish, timeout=5)
+    finally:
+        await proxy.close()
+
+    assert done, "a QoS 1 publish started during exit hangs"
+    assert isinstance(late_publish[0].exception(), AsyncioMqttPublishError)
