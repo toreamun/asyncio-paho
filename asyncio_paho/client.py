@@ -87,7 +87,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._reconnect_on_failure = reconnect_on_failure
         self._is_disconnecting = False
         self._is_connect_async = False
-        self._socket_registration_failed = False
         self._connect_ex: Exception | None = None
         self._connect_callback_ex: Exception | None = None
         self._loop_misc_task: asyncio.Task[None] | None = None
@@ -334,12 +333,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         try:
             self._event_loop.add_reader(sock, client.loop_read)
         except NotImplementedError as ex:
-            # Close the socket, so that a later disconnect() has nothing to
-            # register with the event loop and the socket does not leak.
-            self._socket_registration_failed = True
-            sock.close()
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
-        self._socket_registration_failed = False
         # When transport="websockets", sock is WebsocketWrapper which has no setsockopt:
         if isinstance(sock, socket.socket):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
@@ -356,8 +350,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     def _on_socket_register_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
-        if self._socket_registration_failed:
-            return  # The socket was closed when add_reader failed.
         try:
             self._event_loop.add_writer(sock, client.loop_write)
         except NotImplementedError as ex:
@@ -400,6 +392,12 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                     self.reconnect()
                 except Exception as ex:
                     self._connect_ex = ex
+                    # A socket may be open if the failure came after Paho opened
+                    # it, e.g. when add_reader() is not supported. Let Paho close
+                    # it, so that disconnect() does not use it and it does not
+                    # leak. This must not run inside a Paho callback, as Paho
+                    # holds a non-reentrant lock while it calls them.
+                    self._sock_close()
                     on_connect_fail = super().on_connect_fail
                     if on_connect_fail:
                         on_connect_fail(self, self._userdata)
