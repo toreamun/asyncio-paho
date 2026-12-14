@@ -110,6 +110,21 @@ Like `asyncio_subscribe()`, `asyncio_unsubscribe()` unsubscribes from one topic 
 await client.asyncio_unsubscribe("mytopic")
 ```
 
+### asyncio_publish
+
+`asyncio_publish()` publishes a message and returns its message id when the message has been sent (QoS 0) or acknowledged by the broker (QoS 1 and 2).
+
+```python
+await client.asyncio_publish("mytopic", "payload", qos=1)
+```
+
+It raises `AsyncioMqttPublishError` (a subclass of `RuntimeError`) when the message will not be published:
+
+- a QoS 0 message that was not sent when the connection was lost
+- a QoS 1 or 2 message that was not acknowledged when the client disconnected or stopped reconnecting
+
+QoS 1 and 2 messages are sent again after a reconnect, so `asyncio_publish()` waits through a reconnect. As with Paho's `publish()`, a `RuntimeError` is raised if the client is not connected when the message is published.
+
 ### Callbacks
 
 Paho has a lot of callbacks. Async alternatives have been added for some of them, but they are mutally exclusive (you have to pick sync or async for eatch callback type). Multiple async listeners can be added to the same event, and a function handle to unsubscribe is returned when adding.

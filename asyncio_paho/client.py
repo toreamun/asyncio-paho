@@ -62,6 +62,10 @@ class AsyncioMqttAuthError(AsyncioMqttConnectError):
     """MQTT authentication error."""
 
 
+class AsyncioMqttPublishError(RuntimeError):
+    """The message was not published."""
+
+
 class AsyncioPahoClient(paho.Client):  # type: ignore
     """Paho MQTT Client using asyncio for connection loop."""
 
@@ -105,6 +109,10 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         paho.Client.on_socket_unregister_write.fset(
             self, self._on_socket_unregister_write_asyncio
         )
+        # Messages that asyncio_publish waits for, by message id.
+        self._pending_publishes: dict[
+            int, tuple[asyncio.Future[int], paho.MQTTMessageInfo, int]
+        ] = {}
         # Socket callbacks set by the user. See the on_socket_* properties.
         self._user_on_socket_open: SocketCallback | None = None
         self._user_on_socket_close: SocketCallback | None = None
@@ -206,6 +214,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         """Disconnect a connected client from the broker."""
         result: int = super().disconnect(reasoncode, properties)
         self._is_disconnecting = True
+        self._fail_pending_publishes("the client disconnected", only_qos0=False)
         if self._loop_misc_task:
             self._loop_misc_task.cancel()
             self._loop_misc_task = None
@@ -279,27 +288,51 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         retain: bool = False,
         properties: paho.Properties | None = None,
     ) -> int:
-        """Publish a message on a topic."""
-        subscribed_future: asyncio.Future[int] = self._event_loop.create_future()
+        """Publish a message on a topic, and return its message id when published.
 
-        result: paho.MQTTMessageInfo
+        Raises AsyncioMqttPublishError if the message will not be published: a
+        QoS 0 message that was not sent when the connection was lost, or a QoS 1
+        or 2 message that was not acknowledged when the client disconnected or
+        stopped reconnecting. QoS 1 and 2 messages are sent again after a
+        reconnect.
+        """
+        published_future: asyncio.Future[int] = self._event_loop.create_future()
 
         async def on_publish(client: paho.Client, userdata: Any, mid: int) -> None:
-            nonlocal result
-            if result.mid == mid:
-                nonlocal subscribed_future
-                subscribed_future.set_result(mid)
+            pending = self._pending_publishes.get(mid)
+            if pending and not pending[0].done():
+                pending[0].set_result(mid)
 
         unsubscribe = self.asyncio_listeners.add_on_publish(
             on_publish, is_high_pri=True
         )
         try:
-            result = super().publish(topic, payload, qos, retain, properties)
-            while not result.is_published():
-                await asyncio.sleep(0.001)
-            return await subscribed_future
+            info = super().publish(topic, payload, qos, retain, properties)
+            # Raises if Paho did not accept the message, e.g. when not connected.
+            if info.is_published():
+                return info.mid
+            self._pending_publishes[info.mid] = (published_future, info, qos)
+            try:
+                return await published_future
+            finally:
+                # Paho reuses message ids, so only remove our own entry.
+                if (
+                    self._pending_publishes.get(info.mid, (None,))[0]
+                    is published_future
+                ):
+                    del self._pending_publishes[info.mid]
         finally:
             unsubscribe()
+
+    def _fail_pending_publishes(self, reason: str, only_qos0: bool) -> None:
+        for future, info, qos in list(self._pending_publishes.values()):
+            if future.done() or info.is_published() or (only_qos0 and qos > 0):
+                continue
+            future.set_exception(
+                AsyncioMqttPublishError(
+                    f"Message {info.mid} was not confirmed as published: {reason}"
+                )
+            )
 
     async def asyncio_subscribe(
         self,
@@ -405,6 +438,11 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         sock: socket.socket,
     ) -> None:
         self._event_loop.remove_reader(sock)
+        # Paho drops QoS 0 messages that were not sent, and sends QoS 1 and 2
+        # messages again after a reconnect.
+        self._fail_pending_publishes(
+            "the connection was lost", only_qos0=self._reconnect_on_failure
+        )
         if self._user_on_socket_close:
             self._user_on_socket_close(client, userdata, sock)
 
@@ -547,7 +585,7 @@ class _Listeners:
         self,
         client: AsyncioPahoClient,
         loop: asyncio.AbstractEventLoop,
-        log: Callable[[int, str, str], None],
+        log: Callable[..., None],
     ) -> None:
         self._client = client
         self._event_loop = loop
