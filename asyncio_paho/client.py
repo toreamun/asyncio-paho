@@ -101,6 +101,9 @@ class AsyncioMqttUnsubscribeError(RuntimeError):
 class AsyncioPahoClient(paho.Client):  # type: ignore
     """Paho MQTT Client using asyncio for connection loop."""
 
+    # Seconds that exit waits for queued packets and DISCONNECT to be sent.
+    _DISCONNECT_TIMEOUT = 5.0
+
     def __init__(
         self,
         client_id: str = "",
@@ -165,11 +168,14 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     async def __aexit__(self, *args: object, **kwargs: Any) -> None:
         """Exit context.
 
-        Disconnect, and wait for the network loop task and for the listener
-        tasks that were started for events received before the disconnect.
+        Disconnect, and wait until queued packets and DISCONNECT are sent and
+        the socket is closed. Then wait for the network loop task and for the
+        listener tasks that were started for events received before the
+        disconnect.
         """
         loop_misc_task = self._loop_misc_task
         self.disconnect()
+        await self._wait_for_socket_closed()
         if loop_misc_task:
             # The task logs its own exception, see _on_loop_misc_done.
             await asyncio.gather(loop_misc_task, return_exceptions=True)
@@ -531,6 +537,23 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._event_loop.remove_writer(sock)
         if self._user_on_socket_unregister_write:
             self._user_on_socket_unregister_write(client, userdata, sock)
+
+    async def _wait_for_socket_closed(self) -> None:
+        # The event loop writes the queued packets, and Paho closes the socket
+        # when DISCONNECT is written. Close it if that takes too long, e.g. when
+        # the broker stops reading, so that the socket does not leak.
+        deadline = self._event_loop.time() + self._DISCONNECT_TIMEOUT
+        # _sock and _sock_close are private Paho API, not in paho-mqtt-stubs.
+        while self._sock is not None:  # type: ignore[attr-defined]
+            if self._event_loop.time() >= deadline:
+                self._log(
+                    paho.MQTT_LOG_WARNING,
+                    "Timeout sending DISCONNECT after %s seconds, closing the socket",
+                    self._DISCONNECT_TIMEOUT,
+                )
+                self._sock_close()  # type: ignore[attr-defined]
+                return
+            await asyncio.sleep(0.01)
 
     def _check_event_loop_supported(self) -> None:
         """Fail early on the Windows ProactorEventLoop."""

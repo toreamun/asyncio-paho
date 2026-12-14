@@ -55,6 +55,8 @@ async with AsyncioPahoClient() as client:
     # do mqtt stuff - client.Disconnect() is called when exiting context.
 ```
 
+When exiting the context, the client disconnects and waits until queued packets and the DISCONNECT are sent, for up to 5 seconds, and then closes the connection. It also waits for async listeners still handling events received before the disconnect. QoS 1 and 2 messages beyond Paho's limit of messages in flight (`max_inflight_messages_set()`, 20 by default) are not sent before the disconnect; `asyncio_publish()` raises `AsyncioMqttPublishError` for them.
+
 ### Windows
 
 The client needs an event loop that supports `add_reader()` and `add_writer()`. The default event loop on Windows, `ProactorEventLoop`, does not, and the client raises `NotImplementedError` when it is used. Use `SelectorEventLoop` instead. On Python 3.12 and later:

@@ -1,4 +1,4 @@
-"""TCP proxy that can drop its connections, or discard what the target sends."""
+"""TCP proxy that can drop connections, and lose or hold back data."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ class DroppingProxy:
         self.port = 0
         # While true, data from the target is discarded, as if it never answered.
         self.discard_from_target = False
+        # While true, nothing is read from the client, as from a stuck target.
+        self.stop_reading_from_client = False
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
@@ -54,7 +56,12 @@ class DroppingProxy:
         from_target: bool,
     ) -> None:
         try:
-            while data := await reader.read(65536):
+            while True:
+                while not from_target and self.stop_reading_from_client:
+                    await asyncio.sleep(0.01)
+                data = await reader.read(65536)
+                if not data:
+                    break
                 if from_target and self.discard_from_target:
                     continue
                 writer.write(data)

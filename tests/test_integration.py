@@ -653,3 +653,59 @@ async def test_exit_does_not_wait_for_ack_that_will_not_come():
     task.result()
     assert len(listener_errors) == 1
     assert isinstance(listener_errors[0], AsyncioMqttSubscribeError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exit_sends_queued_messages_and_closes_socket():
+    """Exit waits until queued messages and DISCONNECT are sent."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    received: list[bytes] = []
+    async with AsyncioPahoClient() as subscriber:
+
+        async def on_message_async(_client: Any, _userdata: Any, msg: Any) -> None:
+            received.append(msg.payload)
+
+        subscriber.asyncio_listeners.add_on_message(on_message_async)
+        await subscriber.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await subscriber.asyncio_subscribe(topic, qos=1)
+
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            # Fewer than Paho's limit of 20 QoS 1 messages in flight: Paho holds
+            # back messages over the limit until it gets a PUBACK.
+            for i in range(15):
+                client.publish(topic, str(i).encode() + b"x" * 20000, qos=1)
+            sock = client.socket()
+        assert sock.fileno() == -1, "the socket was not closed"
+        assert client.socket() is None
+
+        await _wait_until(lambda: len(received) == 15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog):
+    """Exit closes the socket after a timeout if DISCONNECT cannot be sent."""
+    monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    logs: list[str] = []
+    try:
+        async with AsyncioPahoClient() as client:
+            client.on_log = lambda _c, _u, _level, buf: logs.append(buf)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.stop_reading_from_client = True
+            for _ in range(100):
+                client.publish("asyncio-paho/test", b"x" * 50000, qos=0)
+            sock = client.socket()
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+        assert loop.time() - started < 3
+        assert sock.fileno() == -1, "the socket was not closed"
+    finally:
+        await proxy.close()
+
+    assert any("DISCONNECT" in line and "timeout" in line.lower() for line in logs), (
+        logs
+    )
