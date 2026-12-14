@@ -1,4 +1,5 @@
 """Asyncio Paho MQTT Client module."""
+
 from __future__ import annotations
 
 import asyncio
@@ -356,7 +357,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                 self._is_connect_async = False
 
             while True:
-
                 return_code = paho.MQTT_ERR_SUCCESS
                 while return_code == paho.MQTT_ERR_SUCCESS:
                     return_code = self.loop_misc()

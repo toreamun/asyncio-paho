@@ -1,4 +1,5 @@
 """Python package setup."""
+
 import setuptools
 
 with open("README.md", "r", encoding="UTF-8") as fh:
