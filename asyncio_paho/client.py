@@ -522,6 +522,14 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._log(
                 paho.MQTT_LOG_WARNING, "Exception raised by loop_misc task: %r", ex
             )
+        # The client does not reconnect without this task, so messages waiting
+        # for a reconnect will not be published. Skip this if disconnect()
+        # stopped the task (it fails the publishes itself and clears the task),
+        # or if a newer task replaced it for a new connection.
+        if task is self._loop_misc_task:
+            self._fail_pending_publishes(
+                "the client stopped reconnecting", only_qos0=False
+            )
 
     async def _loop_misc(self) -> None:
         try:

@@ -467,7 +467,9 @@ async def test_asyncio_publish_qos0_lost_connection_raises():
             client.reconnect_delay_set(0, 1)
             await client.asyncio_connect("127.0.0.1", proxy.port)
             tasks = _start_publishes(client, qos=0)
-            await asyncio.sleep(0.01)
+            # The client writes from the event loop, so the publishes are still
+            # queued when the connection drops.
+            await asyncio.sleep(0)
             proxy.drop()
             done, pending = await asyncio.wait(tasks, timeout=5)
             for task in pending:
@@ -492,7 +494,9 @@ async def test_asyncio_publish_qos1_survives_reconnect():
             client.reconnect_delay_set(0, 1)
             await client.asyncio_connect("127.0.0.1", proxy.port)
             tasks = _start_publishes(client, qos=1)
-            await asyncio.sleep(0.01)
+            # The client writes from the event loop, so the publishes are still
+            # queued when the connection drops.
+            await asyncio.sleep(0)
             proxy.drop()
             done, pending = await asyncio.wait(tasks, timeout=10)
             for task in pending:
@@ -515,7 +519,7 @@ async def test_asyncio_publish_qos1_raises_on_disconnect():
             client.reconnect_delay_set(0, 1)
             await client.asyncio_connect("127.0.0.1", proxy.port)
             tasks = _start_publishes(client, qos=1)
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
             await proxy.close()  # Drop the connection, and refuse reconnects.
             await asyncio.sleep(0.5)
             client.disconnect()
@@ -528,4 +532,33 @@ async def test_asyncio_publish_qos1_raises_on_disconnect():
     assert not pending, f"{len(pending)} publishes did not complete"
     errors = [task.exception() for task in done if task.exception()]
     assert errors, "expected messages waiting for a reconnect"
+    assert all(isinstance(error, AsyncioMqttPublishError) for error in errors), errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_publish_raises_when_network_loop_task_fails():
+    """QoS 1 messages raise when the client stops reconnecting after an error."""
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(0, 1)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+
+            def reconnect_fails() -> None:
+                raise ValueError("unexpected reconnect failure")
+
+            client.reconnect = reconnect_fails
+            tasks = _start_publishes(client, qos=1)
+            await asyncio.sleep(0)
+            proxy.drop()
+            done, pending = await asyncio.wait(tasks, timeout=5)
+            for task in pending:
+                task.cancel()
+    finally:
+        await proxy.close()
+
+    assert not pending, f"{len(pending)} publishes did not complete"
+    errors = [task.exception() for task in done]
     assert all(isinstance(error, AsyncioMqttPublishError) for error in errors), errors
