@@ -6,6 +6,7 @@ import asyncio
 import gc
 import logging
 import socket
+import threading
 import uuid
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -347,31 +348,41 @@ async def test_user_socket_callbacks_after_reconnect():
 
 
 async def test_user_socket_callbacks_are_chained():
-    """The client's socket callbacks do their own work, then call the user's."""
+    """The client's write callbacks do their own work, then call the user's.
+
+    on_socket_open and on_socket_close are Paho's own: the client does its
+    socket work elsewhere, so a user callback set there is kept as in Paho.
+    """
     loop = asyncio.get_running_loop()
     calls: list[str] = []
     sock, other = socket.socketpair()
+
+    def on_open(c: Any, u: Any, s: Any) -> None:
+        calls.append("open")
+
+    def on_close(c: Any, u: Any, s: Any) -> None:
+        calls.append("close")
+
     try:
         async with AsyncioPahoClient() as client:
-            client.on_socket_close = lambda c, u, s: calls.append("close")
+            client.on_socket_open = on_open
+            client.on_socket_close = on_close
             client.on_socket_register_write = lambda c, u, s: calls.append("write")
             client.on_socket_unregister_write = lambda c, u, s: calls.append("unwrite")
+            assert client.on_socket_open is on_open
+            assert client.on_socket_close is on_close
 
-            # Paho calls its socket callbacks through these properties.
+            # Paho calls its write callbacks through these properties.
             client.on_socket_register_write(client, None, sock)
             assert loop.remove_writer(sock)  # The client registered the writer.
             loop.add_writer(sock, lambda: None)
             client.on_socket_unregister_write(client, None, sock)
             assert not loop.remove_writer(sock)  # The client removed it.
-
-            loop.add_reader(sock, lambda: None)
-            client.on_socket_close(client, None, sock)
-            assert not loop.remove_reader(sock)  # The client removed the reader.
     finally:
         sock.close()
         other.close()
 
-    assert calls == ["write", "unwrite", "close"]
+    assert calls == ["write", "unwrite"]
 
 
 @pytest.mark.asyncio
@@ -712,9 +723,8 @@ async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog)
     assert any("DISCONNECT" in line and "timeout" in line.lower() for line in logs), (
         logs
     )
-    # Not 0: the DISCONNECT was not sent, so the broker sees a lost connection.
-    assert len(disconnects) == 1
-    assert disconnects[0] != paho.MQTT_ERR_SUCCESS
+    # 0, as Paho reports a connection lost while the client disconnects.
+    assert disconnects == [paho.MQTT_ERR_SUCCESS]
 
 
 @pytest.mark.asyncio
@@ -804,5 +814,119 @@ async def test_ack_received_just_before_socket_close_succeeds():
             client._sock_close()
             proxy.discard_from_target = False
             assert await asyncio.wait_for(task, 5) == (paho.MQTT_ERR_SUCCESS, mid)
+    finally:
+        await proxy.close()
+
+
+def _run_in_own_thread(scenario: Callable[[], Coroutine[Any, Any, None]]) -> None:
+    """Run scenario in an event loop of its own, and fail if the loop freezes.
+
+    A deadlock blocks the thread of the event loop for good: in a thread of its
+    own, it does not also stop the test run.
+    """
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            asyncio.run(scenario())
+        except BaseException as ex:  # noqa: BLE001
+            errors.append(ex)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(20)
+    assert not thread.is_alive(), "the event loop froze"
+    if errors:
+        raise errors[0]
+
+
+async def _reconnect_from_callback(
+    set_callback: Callable[[AsyncioPahoClient], None], drop: bool
+) -> None:
+    connects = 0
+
+    async def on_connect_async(*args: Any) -> None:
+        nonlocal connects
+        connects += 1
+
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.asyncio_listeners.add_on_connect(on_connect_async)
+            set_callback(client)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            if drop:
+                proxy.drop()
+            else:
+                topic = f"asyncio-paho/test/{uuid.uuid4()}"
+                await client.asyncio_subscribe(topic)
+                client.publish(topic, b"reconnect")
+            await _wait_until(lambda: connects == 2)
+            assert client.is_connected()
+    finally:
+        await proxy.close()
+
+
+@pytest.mark.broker
+def test_reconnect_from_on_disconnect_does_not_freeze_event_loop():
+    """reconnect() called from on_disconnect, a common Paho pattern, works.
+
+    Paho holds a lock that is not reentrant while it calls on_disconnect, and
+    reconnect() calls the socket callbacks, which take the same lock.
+    """
+
+    def set_callback(client: AsyncioPahoClient) -> None:
+        def on_disconnect(c: paho.Client, u: Any, rc: int) -> None:
+            if rc:
+                c.reconnect()
+
+        client.on_disconnect = on_disconnect
+
+    _run_in_own_thread(lambda: _reconnect_from_callback(set_callback, drop=True))
+
+
+@pytest.mark.broker
+def test_reconnect_from_on_message_does_not_freeze_event_loop():
+    """reconnect() called from on_message works."""
+
+    def set_callback(client: AsyncioPahoClient) -> None:
+        client.on_message = lambda c, u, msg: c.reconnect()
+
+    _run_in_own_thread(lambda: _reconnect_from_callback(set_callback, drop=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exit_timeout_finishes_when_on_disconnect_raises(monkeypatch):
+    """An exception from on_disconnect at the exit timeout is raised after exit.
+
+    Exit still closes the socket and waits for the listener tasks first.
+    """
+    monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    listener_done = False
+
+    async def slow_listener(*args: Any) -> None:
+        nonlocal listener_done
+        await asyncio.sleep(1)
+        listener_done = True
+
+    def on_disconnect(c: paho.Client, u: Any, rc: int) -> None:
+        raise ValueError("from on_disconnect")
+
+    try:
+        with pytest.raises(ValueError, match="from on_disconnect"):
+            async with AsyncioPahoClient() as client:
+                client.on_disconnect = on_disconnect
+                client.asyncio_listeners.add_on_connect(slow_listener)
+                await client.asyncio_connect("127.0.0.1", proxy.port)
+                proxy.stop_reading_from_client = True
+                for _ in range(200):
+                    client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
+                sock = client.socket()
+        assert sock.fileno() == -1, "the socket was not closed"
+        assert listener_done
     finally:
         await proxy.close()

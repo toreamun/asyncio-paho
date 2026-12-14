@@ -133,11 +133,9 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._loop_misc_task: asyncio.Task[None] | None = None
 
         self._asyncio_listeners = _Listeners(self, self._event_loop, self._log)
-        # Paho also reads its private callback attributes, for example to decide
-        # whether to write directly or wait for on_socket_register_write. Set
-        # them through Paho's own setters, as the properties are overridden below.
-        paho.Client.on_socket_open.fset(self, self._on_socket_open_asyncio)
-        paho.Client.on_socket_close.fset(self, self._on_socket_close_asyncio)
+        # Paho also reads its private callback attribute to decide whether to
+        # write directly or wait for on_socket_register_write. Set it through
+        # Paho's own setter, as the property is overridden below.
         paho.Client.on_socket_register_write.fset(
             self, self._on_socket_register_write_asyncio
         )
@@ -153,9 +151,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._pending_acks: dict[
             int, tuple[asyncio.Future[None], type[RuntimeError], str]
         ] = {}
-        # Socket callbacks set by the user. See the on_socket_* properties.
-        self._user_on_socket_open: SocketCallback | None = None
-        self._user_on_socket_close: SocketCallback | None = None
+        # Write callbacks set by the user. See the on_socket_* properties.
         self._user_on_socket_register_write: SocketCallback | None = None
         self._user_on_socket_unregister_write: SocketCallback | None = None
 
@@ -175,34 +171,21 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         """
         loop_misc_task = self._loop_misc_task
         self.disconnect()
-        await self._wait_for_socket_closed()
+        on_disconnect_ex = await self._wait_for_socket_closed()
         if loop_misc_task:
             # The task logs its own exception, see _on_loop_misc_done.
             await asyncio.gather(loop_misc_task, return_exceptions=True)
         await self._asyncio_listeners._wait_for_tasks()
+        if on_disconnect_ex is not None:
+            raise on_disconnect_ex
 
-    # Paho calls its socket callbacks through the on_socket_* properties. The
-    # client needs them to register the socket with the event loop, so the
-    # properties always return the client's own callbacks. A callback set by the
-    # user is called by the client's callback, after the client's own work.
-
-    @property
-    def on_socket_open(self) -> SocketCallback:
-        """Callback called just after the socket was opened."""
-        return self._on_socket_open_asyncio
-
-    @on_socket_open.setter
-    def on_socket_open(self, func: SocketCallback | None) -> None:
-        self._user_on_socket_open = func
-
-    @property
-    def on_socket_close(self) -> SocketCallback:
-        """Callback called just before the socket is closed."""
-        return self._on_socket_close_asyncio
-
-    @on_socket_close.setter
-    def on_socket_close(self, func: SocketCallback | None) -> None:
-        self._user_on_socket_close = func
+    # The client registers its socket with the event loop when Paho opens and
+    # closes it, in reconnect() and _sock_close() below, not in on_socket_open
+    # and on_socket_close: Paho calls those while it holds a lock that is not
+    # reentrant, so reconnect() called from a Paho callback would deadlock.
+    # Paho reads on_socket_register_write and on_socket_unregister_write
+    # through these properties, which always return the client's callbacks. A
+    # callback set by the user is called by the client's, after its own work.
 
     @property
     def on_socket_register_write(self) -> SocketCallback:
@@ -481,26 +464,37 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             "The threaded interface of loop_stop() cannot be used with AsyncioPahoClient."
         )
 
-    def _on_socket_open_asyncio(
-        self, client: paho.Client, userdata: Any, sock: socket.socket | Any
-    ) -> None:
+    def reconnect(self) -> int:
+        """Reconnect the client after a disconnect. See Paho Client."""
         try:
-            self._event_loop.add_reader(sock, client.loop_read)
+            result: int = super().reconnect()
+        finally:
+            # Also when Paho raised after it opened the socket, e.g. in the
+            # user's on_socket_open: _sock_close() then removes the reader.
+            sock = self._sock  # type: ignore[attr-defined]
+            if sock is not None:
+                self._on_socket_opened(sock)
+        return result
+
+    def _sock_close(self) -> None:
+        # Paho closes the socket here, and only here, after it calls
+        # on_socket_unregister_write and on_socket_close.
+        sock = self._sock  # type: ignore[attr-defined]
+        if sock is not None:
+            self._on_socket_closing(sock)
+        super()._sock_close()  # type: ignore[misc]
+
+    def _on_socket_opened(self, sock: socket.socket | Any) -> None:
+        try:
+            self._event_loop.add_reader(sock, self.loop_read)
         except NotImplementedError as ex:
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
         # When transport="websockets", sock is WebsocketWrapper which has no setsockopt:
         if isinstance(sock, socket.socket):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
         self._ensure_loop_misc_started()
-        if self._user_on_socket_open:
-            self._user_on_socket_open(client, userdata, sock)
 
-    def _on_socket_close_asyncio(
-        self,
-        client: paho.Client,
-        userdata: Any,
-        sock: socket.socket,
-    ) -> None:
+    def _on_socket_closing(self, sock: socket.socket | Any) -> None:
         # A loop without add_reader() has nothing registered to remove, and
         # usually no remove_reader() either.
         with contextlib.suppress(NotImplementedError):
@@ -513,8 +507,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._fail_pending(
                 "the connection was lost", only_qos0=self._reconnect_on_failure
             )
-        if self._user_on_socket_close:
-            self._user_on_socket_close(client, userdata, sock)
 
     def _on_socket_register_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
@@ -534,7 +526,11 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         if self._user_on_socket_unregister_write:
             self._user_on_socket_unregister_write(client, userdata, sock)
 
-    async def _wait_for_socket_closed(self) -> None:
+    async def _wait_for_socket_closed(self) -> Exception | None:
+        """Wait until the socket is closed, and close it after a timeout.
+
+        Return an exception that on_disconnect raised when called here.
+        """
         # The event loop writes the queued packets, and Paho closes the socket
         # when DISCONNECT is written. Close it if that takes too long, e.g. when
         # the broker stops reading, so that the socket does not leak.
@@ -547,11 +543,15 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                     "Timeout sending DISCONNECT after %s seconds, closing the socket",
                     self._DISCONNECT_TIMEOUT,
                 )
-                self._sock_close()  # type: ignore[attr-defined]
-                # As for a lost connection: the broker did not get DISCONNECT.
-                self._do_on_disconnect(paho.MQTT_ERR_CONN_LOST)  # type: ignore[attr-defined]
-                return
+                self._sock_close()
+                # Paho reports a connection lost while disconnecting with 0.
+                try:
+                    self._do_on_disconnect(paho.MQTT_ERR_SUCCESS)  # type: ignore[attr-defined]
+                except Exception as ex:  # noqa: BLE001 - raised after the exit
+                    return ex
+                return None
             await asyncio.sleep(0.01)
+        return None
 
     def _check_event_loop_supported(self) -> None:
         """Fail early on the Windows ProactorEventLoop."""
