@@ -31,7 +31,6 @@ async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, 
     def on_connect(
         client: paho.Client, userdata: Any, flags_dict: dict[str, Any], result: int
     ) -> None:
-        # pylint: disable=unused-argument
         nonlocal subscribe_result
         subscribe_result = client.subscribe(test_topic)
 
@@ -42,13 +41,11 @@ async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, 
         )
 
     def on_connect_fail(client: paho.Client, userdata: Any) -> None:
-        # pylint: disable=unused-argument
         print("Connect failed")
 
     def on_subscribe(
         client: paho.Client, userdata: Any, mid: int, granted_qos: tuple[int, ...]
     ) -> None:
-        # pylint: disable=unused-argument
         print("Subscription done.")
 
         nonlocal subscribe_result
@@ -57,12 +54,10 @@ async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, 
         subscribed_future.set_result(None)
 
     def on_message(client, userdata, msg: paho.MQTTMessage):
-        # pylint: disable=unused-argument
         print(f"Received from {msg.topic}: {msg.payload!s}")
         done_future.set_result(msg.payload)
 
     def on_log(client, userdata, level, buf):
-        # pylint: disable=unused-argument
         print(f"LOG: {buf}")
 
     async with AsyncioPahoClient(loop=event_loop) as client:
@@ -110,7 +105,6 @@ async def test_async_connect_publish_subscribe(
         flags_dict: dict[str, Any],
         result: int,
     ) -> None:
-        # pylint: disable=unused-argument
         await on_connect()
 
     async def on_connect_v5_async(
@@ -120,11 +114,9 @@ async def test_async_connect_publish_subscribe(
         reason_code: paho.ReasonCodes,
         properties: paho.Properties,
     ) -> None:
-        # pylint: disable=unused-argument
         await on_connect()
 
     async def on_message_async(client, userdata, msg: paho.MQTTMessage):
-        # pylint: disable=unused-argument
         print(f"Received from {msg.topic}: {msg.payload!s}")
         nonlocal received_future
         received_future.set_result(msg)
@@ -167,7 +159,6 @@ async def test_async_connect_publish_subscribe_retained(
         )
 
     async def on_message_async(client, userdata, msg: paho.MQTTMessage):
-        # pylint: disable=unused-argument
         print(f"Received from {msg.topic}: {msg.payload!s}")
         nonlocal received_future
         received_future.set_result(msg)

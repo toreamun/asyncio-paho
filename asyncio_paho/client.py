@@ -50,7 +50,6 @@ class AsyncioMqttAuthError(AsyncioMqttConnectError):
 
 
 class AsyncioPahoClient(paho.Client):  # type: ignore
-    # pylint: disable=too-many-instance-attributes
     """Paho MQTT Client using asyncio for connection loop."""
 
     def __init__(
@@ -63,7 +62,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         reconnect_on_failure: bool = True,
         loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
-        # pylint: disable=too-many-arguments
         """Initialize AsyncioPahoClient. See Paho Client for documentation."""
         super().__init__(
             client_id,
@@ -120,7 +118,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         clean_start: bool | int = paho.MQTT_CLEAN_START_FIRST_ONLY,
         properties: paho.Properties | None = None,
     ) -> None:
-        # pylint: disable=too-many-arguments
         """
         Connect to a remote broker asynchronously.
 
@@ -156,7 +153,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         properties: paho.Properties | None = None,
         ignore_connect_error: bool = False,
     ) -> Any | None:
-        # pylint: disable=too-many-arguments
         """Connect to a remote broker asynchronously and return when done."""
         connect_future: asyncio.Future[int] = self._event_loop.create_future()
         self._connect_callback_ex = None
@@ -164,10 +160,10 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
         if self.on_connect not in (
             None,
-            self._asyncio_listeners._on_connect_forwarder,  # pylint: disable=protected-access
+            self._asyncio_listeners._on_connect_forwarder,
         ) or self.on_connect_fail not in (
             None,
-            self._asyncio_listeners._on_connect_fail_forwarder,  # pylint: disable=protected-access
+            self._asyncio_listeners._on_connect_fail_forwarder,
         ):
             raise RuntimeError(
                 "async_connect cannot be used when on_connect or on_connect_fail is set. "
@@ -175,7 +171,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             )
 
         async def connect_callback(*args: Any) -> None:
-            # pylint: disable=unused-argument
             nonlocal connect_future
             if self._connect_callback_ex or self._connect_ex:
                 connect_exception = self._connect_ex or self._connect_callback_ex
@@ -215,14 +210,12 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         retain: bool = False,
         properties: paho.Properties | None = None,
     ) -> int:
-        # pylint: disable=too-many-arguments
         """Publish a message on a topic."""
         subscribed_future: asyncio.Future[int] = self._event_loop.create_future()
 
         result: paho.MQTTMessageInfo
 
         async def on_publish(client: paho.Client, userdata: Any, mid: int) -> None:
-            # pylint: disable=unused-argument
             nonlocal result
             if result.mid == mid:
                 nonlocal subscribed_future
@@ -251,7 +244,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         result: tuple[int, int]
 
         async def on_subscribe(*args: Any) -> None:
-            # pylint: disable=unused-argument
             nonlocal result
             if result[1] == args[2]:  # mid should match if relevant
                 nonlocal subscribed_future
@@ -309,19 +301,16 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         userdata: Any,
         sock: socket.socket,
     ) -> None:
-        # pylint: disable=unused-argument
         self._event_loop.remove_reader(sock)
 
     def _on_socket_register_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
-        # pylint: disable=unused-argument
         self._event_loop.add_writer(sock, client.loop_write)
 
     def _on_socket_unregister_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
-        # pylint: disable=unused-argument
         self._event_loop.remove_writer(sock)
 
     def _ensure_loop_misc_started(self) -> None:
@@ -484,11 +473,11 @@ class _Listeners:
         return self._add_async_listener(_EventType.ON_CONNECT, callback, is_high_pri)
 
     def _on_connect_forwarder(self, *args: Any) -> None:
-        self._client._connect_callback_ex = None  # pylint: disable=protected-access
+        self._client._connect_callback_ex = None
         try:
             self._async_forwarder(_EventType.ON_CONNECT, *args)
         except Exception as ex:  # noqa: BLE001 - re-raised by asyncio_connect
-            self._client._connect_callback_ex = ex  # pylint: disable=protected-access
+            self._client._connect_callback_ex = ex
 
     def add_on_connect_fail(
         self,
