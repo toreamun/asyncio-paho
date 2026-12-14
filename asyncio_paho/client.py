@@ -8,12 +8,14 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from enum import Enum, auto
-from typing import Any, Coroutine, Generator, List, Union
+from typing import TYPE_CHECKING, Any, Coroutine, Generator, List, Union
 
 import paho.mqtt.client as paho
 from paho.mqtt import MQTTException
 
 TopicList = List[Union[str, int]]
+if TYPE_CHECKING:
+    SocketCallback = Callable[[paho.Client, Any, Any], None]
 CONNECTION_ERROR_CODES = {
     1: "Connection refused - incorrect protocol version",
     2: "Connection refused - invalid client identifier",
@@ -92,10 +94,22 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._loop_misc_task: asyncio.Task[None] | None = None
 
         self._asyncio_listeners = _Listeners(self, self._event_loop, self._log)
-        self.on_socket_open = self._on_socket_open_asyncio
-        self.on_socket_close = self._on_socket_close_asyncio
-        self.on_socket_register_write = self._on_socket_register_write_asyncio
-        self.on_socket_unregister_write = self._on_socket_unregister_write_asyncio
+        # Paho also reads its private callback attributes, for example to decide
+        # whether to write directly or wait for on_socket_register_write. Set
+        # them through Paho's own setters, as the properties are overridden below.
+        paho.Client.on_socket_open.fset(self, self._on_socket_open_asyncio)
+        paho.Client.on_socket_close.fset(self, self._on_socket_close_asyncio)
+        paho.Client.on_socket_register_write.fset(
+            self, self._on_socket_register_write_asyncio
+        )
+        paho.Client.on_socket_unregister_write.fset(
+            self, self._on_socket_unregister_write_asyncio
+        )
+        # Socket callbacks set by the user. See the on_socket_* properties.
+        self._user_on_socket_open: SocketCallback | None = None
+        self._user_on_socket_close: SocketCallback | None = None
+        self._user_on_socket_register_write: SocketCallback | None = None
+        self._user_on_socket_unregister_write: SocketCallback | None = None
 
     # typing_extensions.Self needs typing-extensions>=4, which paho-mqtt-stubs
     # does not allow (it requires typing-extensions<4).
@@ -113,6 +127,47 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                 return
             except Exception as ex:  # noqa: BLE001 - __aexit__ must not raise during cleanup
                 self._log(paho.MQTT_LOG_WARNING, "Error from loop_misc: %s", ex)
+
+    # Paho calls its socket callbacks through the on_socket_* properties. The
+    # client needs them to register the socket with the event loop, so the
+    # properties always return the client's own callbacks. A callback set by the
+    # user is called by the client's callback, after the client's own work.
+
+    @property
+    def on_socket_open(self) -> SocketCallback:
+        """Callback called just after the socket was opened."""
+        return self._on_socket_open_asyncio
+
+    @on_socket_open.setter
+    def on_socket_open(self, func: SocketCallback | None) -> None:
+        self._user_on_socket_open = func
+
+    @property
+    def on_socket_close(self) -> SocketCallback:
+        """Callback called just before the socket is closed."""
+        return self._on_socket_close_asyncio
+
+    @on_socket_close.setter
+    def on_socket_close(self, func: SocketCallback | None) -> None:
+        self._user_on_socket_close = func
+
+    @property
+    def on_socket_register_write(self) -> SocketCallback:
+        """Callback called when the socket needs writing."""
+        return self._on_socket_register_write_asyncio
+
+    @on_socket_register_write.setter
+    def on_socket_register_write(self, func: SocketCallback | None) -> None:
+        self._user_on_socket_register_write = func
+
+    @property
+    def on_socket_unregister_write(self) -> SocketCallback:
+        """Callback called when the socket doesn't need writing anymore."""
+        return self._on_socket_unregister_write_asyncio
+
+    @on_socket_unregister_write.setter
+    def on_socket_unregister_write(self, func: SocketCallback | None) -> None:
+        self._user_on_socket_unregister_write = func
 
     @property
     def asyncio_listeners(self) -> _Listeners:
@@ -328,7 +383,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         )
 
     def _on_socket_open_asyncio(
-        self, client: paho.Client, _: Any, sock: socket.socket | Any
+        self, client: paho.Client, userdata: Any, sock: socket.socket | Any
     ) -> None:
         try:
             self._event_loop.add_reader(sock, client.loop_read)
@@ -338,6 +393,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         if isinstance(sock, socket.socket):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
         self._ensure_loop_misc_started()
+        if self._user_on_socket_open:
+            self._user_on_socket_open(client, userdata, sock)
 
     def _on_socket_close_asyncio(
         self,
@@ -346,6 +403,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         sock: socket.socket,
     ) -> None:
         self._event_loop.remove_reader(sock)
+        if self._user_on_socket_close:
+            self._user_on_socket_close(client, userdata, sock)
 
     def _on_socket_register_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
@@ -354,11 +413,15 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._event_loop.add_writer(sock, client.loop_write)
         except NotImplementedError as ex:
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
+        if self._user_on_socket_register_write:
+            self._user_on_socket_register_write(client, userdata, sock)
 
     def _on_socket_unregister_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
         self._event_loop.remove_writer(sock)
+        if self._user_on_socket_unregister_write:
+            self._user_on_socket_unregister_write(client, userdata, sock)
 
     def _check_event_loop_supported(self) -> None:
         """Fail early on the Windows ProactorEventLoop."""

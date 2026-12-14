@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import uuid
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -15,6 +16,7 @@ from asyncio_paho import AsyncioPahoClient
 from asyncio_paho.client import AsyncioMqttAuthError
 
 from .broker_config import MQTT_HOST, MQTT_PORT, MQTT_PORT_AUTH
+from .proxy import DroppingProxy
 
 TOPIC = "asyncioclient"
 
@@ -273,3 +275,79 @@ async def test_asyncio_unsubscribe_list_of_topics():
         result = await client.asyncio_unsubscribe(topics)
         assert result is not None
         assert result[0] == paho.MQTT_ERR_SUCCESS
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_user_socket_callbacks_after_reconnect():
+    """Setting Paho's on_socket_* callbacks must not break the event loop.
+
+    The client registers its socket with the event loop in these callbacks. If
+    a user callback replaced them, the closed socket stayed registered, and a
+    new socket that got the same file descriptor failed with FileNotFoundError.
+    """
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+    calls: list[str] = []
+    connects = 0
+
+    async def on_connect_async(*args: Any) -> None:
+        nonlocal connects
+        connects += 1
+
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(0, 1)
+            client.on_socket_open = lambda c, u, s: calls.append("open")
+            client.on_socket_close = lambda c, u, s: calls.append("close")
+            client.on_socket_register_write = lambda c, u, s: calls.append("write")
+            client.on_socket_unregister_write = lambda c, u, s: calls.append("unwrite")
+            client.asyncio_listeners.add_on_connect(on_connect_async)
+            await asyncio.wait_for(client.asyncio_connect("127.0.0.1", proxy.port), 5)
+
+            proxy.drop()
+            await _wait_until(lambda: "close" in calls)
+            # New sockets may get the file descriptor of the client's old socket.
+            for _ in range(5):
+                _, writer = await asyncio.open_connection(MQTT_HOST, MQTT_PORT)
+                writer.close()
+                await writer.wait_closed()
+            await _wait_until(lambda: connects == 2, timeout=10)
+    finally:
+        await proxy.close()
+        loop.set_exception_handler(None)
+
+    assert loop_errors == []
+    assert calls.count("open") == 2
+    assert "close" in calls
+
+
+async def test_user_socket_callbacks_are_chained():
+    """The client's socket callbacks do their own work, then call the user's."""
+    loop = asyncio.get_running_loop()
+    calls: list[str] = []
+    sock, other = socket.socketpair()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.on_socket_close = lambda c, u, s: calls.append("close")
+            client.on_socket_register_write = lambda c, u, s: calls.append("write")
+            client.on_socket_unregister_write = lambda c, u, s: calls.append("unwrite")
+
+            # Paho calls its socket callbacks through these properties.
+            client.on_socket_register_write(client, None, sock)
+            assert loop.remove_writer(sock)  # The client registered the writer.
+            loop.add_writer(sock, lambda: None)
+            client.on_socket_unregister_write(client, None, sock)
+            assert not loop.remove_writer(sock)  # The client removed it.
+
+            loop.add_reader(sock, lambda: None)
+            client.on_socket_close(client, None, sock)
+            assert not loop.remove_reader(sock)  # The client removed the reader.
+    finally:
+        sock.close()
+        other.close()
+
+    assert calls == ["write", "unwrite", "close"]
