@@ -14,7 +14,12 @@ import paho.mqtt.client as paho
 import pytest
 
 from asyncio_paho import AsyncioPahoClient
-from asyncio_paho.client import AsyncioMqttAuthError, AsyncioMqttPublishError
+from asyncio_paho.client import (
+    AsyncioMqttAuthError,
+    AsyncioMqttPublishError,
+    AsyncioMqttSubscribeError,
+    AsyncioMqttUnsubscribeError,
+)
 
 from .broker_config import MQTT_HOST, MQTT_PORT, MQTT_PORT_AUTH
 from .proxy import DroppingProxy
@@ -562,3 +567,89 @@ async def test_asyncio_publish_raises_when_network_loop_task_fails():
     assert not pending, f"{len(pending)} publishes did not complete"
     errors = [task.exception() for task in done]
     assert all(isinstance(error, AsyncioMqttPublishError) for error in errors), errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+@pytest.mark.parametrize(
+    ("operation", "error"),
+    [
+        ("subscribe", AsyncioMqttSubscribeError),
+        ("unsubscribe", AsyncioMqttUnsubscribeError),
+    ],
+)
+async def test_lost_connection_before_ack_raises(operation, error):
+    """asyncio_subscribe/unsubscribe raise when the ack is lost with the connection.
+
+    Paho does not send SUBSCRIBE or UNSUBSCRIBE again after a reconnect, so the
+    ack never arrives.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(0, 1)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            if operation == "unsubscribe":
+                await client.asyncio_subscribe(topic)
+            proxy.discard_from_target = True  # The ack does not arrive.
+            call = getattr(client, f"asyncio_{operation}")(topic)
+            task = asyncio.create_task(call)
+            await asyncio.sleep(0.2)
+            proxy.discard_from_target = False
+            proxy.drop()
+            done, _ = await asyncio.wait([task], timeout=5)
+            if not done:
+                task.cancel()
+    finally:
+        await proxy.close()
+
+    assert done, f"asyncio_{operation} did not complete"
+    assert isinstance(task.exception(), error), task.exception()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exit_does_not_wait_for_ack_that_will_not_come():
+    """Exit completes while a listener waits for a SUBACK."""
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    listener_errors: list[BaseException] = []
+    acks_discarded = asyncio.Event()
+    waiting = asyncio.Event()
+
+    async def run() -> None:
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+
+            async def on_message_async(*args: Any) -> None:
+                await acks_discarded.wait()
+                subscribe = client.asyncio_subscribe(
+                    f"asyncio-paho/test/{uuid.uuid4()}"
+                )
+                waiting.set()
+                try:
+                    await subscribe
+                except Exception as ex:  # noqa: BLE001 - recorded for the test
+                    listener_errors.append(ex)
+
+            topic = f"asyncio-paho/test/{uuid.uuid4()}"
+            client.asyncio_listeners.add_on_message(on_message_async)
+            await client.asyncio_subscribe(topic)
+            await client.asyncio_publish(topic, b"payload", qos=1)
+            proxy.discard_from_target = True  # The SUBACK will not arrive.
+            acks_discarded.set()
+            await asyncio.wait_for(waiting.wait(), 5)
+            await asyncio.sleep(0.1)  # Let the SUBSCRIBE be sent.
+
+    task = asyncio.create_task(run())
+    try:
+        done, _ = await asyncio.wait([task], timeout=5)
+    finally:
+        await proxy.close()
+
+    assert done, "exit hangs on a listener waiting for SUBACK"
+    task.result()
+    assert len(listener_errors) == 1
+    assert isinstance(listener_errors[0], AsyncioMqttSubscribeError)

@@ -1,4 +1,4 @@
-"""TCP proxy that can drop its connections, to simulate a lost connection."""
+"""TCP proxy that can drop its connections, or discard what the target sends."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ class DroppingProxy:
         self._server: asyncio.AbstractServer | None = None
         self._writers: list[asyncio.StreamWriter] = []
         self.port = 0
+        # While true, data from the target is discarded, as if it never answered.
+        self.discard_from_target = False
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
@@ -41,14 +43,20 @@ class DroppingProxy:
             return
         self._writers.append(target_writer)
         await asyncio.gather(
-            self._pipe(client_reader, target_writer),
-            self._pipe(target_reader, client_writer),
+            self._pipe(client_reader, target_writer, from_target=False),
+            self._pipe(target_reader, client_writer, from_target=True),
         )
 
-    @staticmethod
-    async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _pipe(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        from_target: bool,
+    ) -> None:
         try:
             while data := await reader.read(65536):
+                if from_target and self.discard_from_target:
+                    continue
                 writer.write(data)
                 await writer.drain()
         except (ConnectionError, OSError):

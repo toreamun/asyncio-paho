@@ -90,6 +90,14 @@ class AsyncioMqttPublishError(RuntimeError):
     """The message was not published."""
 
 
+class AsyncioMqttSubscribeError(RuntimeError):
+    """The subscription was not acknowledged by the broker."""
+
+
+class AsyncioMqttUnsubscribeError(RuntimeError):
+    """The unsubscription was not acknowledged by the broker."""
+
+
 class AsyncioPahoClient(paho.Client):  # type: ignore
     """Paho MQTT Client using asyncio for connection loop."""
 
@@ -136,6 +144,11 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # Messages that asyncio_publish waits for, by message id.
         self._pending_publishes: dict[
             int, tuple[asyncio.Future[int], paho.MQTTMessageInfo, int]
+        ] = {}
+        # SUBSCRIBE and UNSUBSCRIBE requests that asyncio_subscribe and
+        # asyncio_unsubscribe wait for an ack of, by message id.
+        self._pending_acks: dict[
+            int, tuple[asyncio.Future[None], type[RuntimeError], str]
         ] = {}
         # Socket callbacks set by the user. See the on_socket_* properties.
         self._user_on_socket_open: SocketCallback | None = None
@@ -238,7 +251,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         """Disconnect a connected client from the broker."""
         result: int = super().disconnect(reasoncode, properties)
         self._is_disconnecting = True
-        self._fail_pending_publishes("the client disconnected", only_qos0=False)
+        self._fail_pending("the client disconnected", only_qos0=False)
         if self._loop_misc_task:
             self._loop_misc_task.cancel()
             self._loop_misc_task = None
@@ -348,6 +361,19 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         finally:
             unsubscribe()
 
+    def _fail_pending(self, reason: str, only_qos0: bool) -> None:
+        """Fail the asyncio_* calls that wait for a broker answer that will not come.
+
+        only_qos0 is true when the client will reconnect: Paho then sends QoS 1
+        and 2 messages again, but not QoS 0 messages, SUBSCRIBE or UNSUBSCRIBE.
+        """
+        self._fail_pending_publishes(reason, only_qos0)
+        for mid, (future, error, request) in list(self._pending_acks.items()):
+            if not future.done():
+                future.set_exception(
+                    error(f"{request} {mid} was not acknowledged: {reason}")
+                )
+
     def _fail_pending_publishes(self, reason: str, only_qos0: bool) -> None:
         for future, info, qos in list(self._pending_publishes.values()):
             if future.done() or info.is_published() or (only_qos0 and qos > 0):
@@ -365,26 +391,20 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         options: paho.SubscribeOptions | None = None,
         properties: paho.Properties | None = None,
     ) -> tuple[int, int] | None:
-        """Subscribe the client to one or more topics."""
-        subscribed_future = self._event_loop.create_future()
-        result: tuple[int, int]
+        """Subscribe the client to one or more topics, and wait for the SUBACK.
 
-        async def on_subscribe(*args: Any) -> None:
-            nonlocal result
-            if result[1] == args[2]:  # mid should match if relevant
-                nonlocal subscribed_future
-                subscribed_future.set_result(None)
-
+        Raises AsyncioMqttSubscribeError if the SUBACK will not arrive: when the
+        connection was lost, the client disconnected or it stopped reconnecting.
+        Returns (MQTT_ERR_NO_CONN, mid) without waiting if not connected.
+        """
         unsubscribe = self.asyncio_listeners.add_on_subscribe(
-            on_subscribe, is_high_pri=True
+            self._on_ack_async, is_high_pri=True
         )
         try:
-            result = super().subscribe(topic, qos, options, properties)
-
+            result: tuple[int, int] = super().subscribe(topic, qos, options, properties)
             if result[0] == paho.MQTT_ERR_NO_CONN:
                 return result
-
-            await subscribed_future
+            await self._wait_for_ack(result[1], AsyncioMqttSubscribeError, "SUBSCRIBE")
             return result
         finally:
             unsubscribe()
@@ -394,29 +414,50 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         topic: str | list[str],
         properties: paho.Properties | None = None,
     ) -> tuple[int, int] | None:
-        """Unsubscribe the client from one or more topics."""
-        unsubscribed_future = self._event_loop.create_future()
-        result: tuple[int, int]
+        """Unsubscribe the client from one or more topics, and wait for the UNSUBACK.
 
-        async def on_unsubscribe(*args: Any) -> None:
-            nonlocal result
-            if result[1] == args[2]:  # mid should match
-                nonlocal unsubscribed_future
-                unsubscribed_future.set_result(None)
-
+        Raises AsyncioMqttUnsubscribeError if the UNSUBACK will not arrive: when
+        the connection was lost, the client disconnected or it stopped
+        reconnecting. Returns (MQTT_ERR_NO_CONN, mid) without waiting if not
+        connected.
+        """
         unsubscribe = self.asyncio_listeners.add_on_unsubscribe(
-            on_unsubscribe, is_high_pri=True
+            self._on_ack_async, is_high_pri=True
         )
         try:
-            result = super().unsubscribe(topic, properties)
-
+            result: tuple[int, int] = super().unsubscribe(topic, properties)
             if result[0] == paho.MQTT_ERR_NO_CONN:
                 return result
-
-            await unsubscribed_future
+            await self._wait_for_ack(
+                result[1], AsyncioMqttUnsubscribeError, "UNSUBSCRIBE"
+            )
             return result
         finally:
             unsubscribe()
+
+    async def _on_ack_async(
+        self, client: paho.Client, userdata: Any, mid: int, *args: Any
+    ) -> None:
+        pending = self._pending_acks.get(mid)
+        if pending and not pending[0].done():
+            pending[0].set_result(None)
+
+    async def _wait_for_ack(
+        self, mid: int, error: type[RuntimeError], request: str
+    ) -> None:
+        """Wait for the ack of a request; raise error if it will not arrive.
+
+        Paho does not send SUBSCRIBE or UNSUBSCRIBE again after a reconnect, so
+        the ack will not arrive once the connection is lost.
+        """
+        future: asyncio.Future[None] = self._event_loop.create_future()
+        self._pending_acks[mid] = (future, error, request)
+        try:
+            await future
+        finally:
+            # Paho reuses message ids, so only remove our own entry.
+            if self._pending_acks.get(mid, (None,))[0] is future:
+                del self._pending_acks[mid]
 
     def user_data_set(self, userdata: Any) -> None:
         """Set the user data variable passed to callbacks. May be any data type."""
@@ -467,7 +508,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._event_loop.remove_reader(sock)
         # Paho drops QoS 0 messages that were not sent, and sends QoS 1 and 2
         # messages again after a reconnect.
-        self._fail_pending_publishes(
+        self._fail_pending(
             "the connection was lost", only_qos0=self._reconnect_on_failure
         )
         if self._user_on_socket_close:
@@ -527,9 +568,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # stopped the task (it fails the publishes itself and clears the task),
         # or if a newer task replaced it for a new connection.
         if task is self._loop_misc_task:
-            self._fail_pending_publishes(
-                "the client stopped reconnecting", only_qos0=False
-            )
+            self._fail_pending("the client stopped reconnecting", only_qos0=False)
 
     async def _loop_misc(self) -> None:
         try:
