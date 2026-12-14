@@ -407,17 +407,12 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         connection was lost, the client disconnected or it stopped reconnecting.
         Returns (MQTT_ERR_NO_CONN, mid) without waiting if not connected.
         """
-        unsubscribe = self.asyncio_listeners.add_on_subscribe(
-            self._on_ack_async, is_high_pri=True
-        )
-        try:
-            result: tuple[int, int] = super().subscribe(topic, qos, options, properties)
-            if result[0] == paho.MQTT_ERR_NO_CONN:
-                return result
-            await self._wait_for_ack(result[1], AsyncioMqttSubscribeError, "SUBSCRIBE")
+        self._asyncio_listeners._set_on_subscribe_forwarder()
+        result: tuple[int, int] = super().subscribe(topic, qos, options, properties)
+        if result[0] == paho.MQTT_ERR_NO_CONN:
             return result
-        finally:
-            unsubscribe()
+        await self._wait_for_ack(result[1], AsyncioMqttSubscribeError, "SUBSCRIBE")
+        return result
 
     async def asyncio_unsubscribe(
         self,
@@ -431,23 +426,17 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         reconnecting. Returns (MQTT_ERR_NO_CONN, mid) without waiting if not
         connected.
         """
-        unsubscribe = self.asyncio_listeners.add_on_unsubscribe(
-            self._on_ack_async, is_high_pri=True
-        )
-        try:
-            result: tuple[int, int] = super().unsubscribe(topic, properties)
-            if result[0] == paho.MQTT_ERR_NO_CONN:
-                return result
-            await self._wait_for_ack(
-                result[1], AsyncioMqttUnsubscribeError, "UNSUBSCRIBE"
-            )
+        self._asyncio_listeners._set_on_unsubscribe_forwarder()
+        result: tuple[int, int] = super().unsubscribe(topic, properties)
+        if result[0] == paho.MQTT_ERR_NO_CONN:
             return result
-        finally:
-            unsubscribe()
+        await self._wait_for_ack(result[1], AsyncioMqttUnsubscribeError, "UNSUBSCRIBE")
+        return result
 
-    async def _on_ack_async(
-        self, client: paho.Client, userdata: Any, mid: int, *args: Any
-    ) -> None:
+    def _on_ack(self, mid: int) -> None:
+        # Called from Paho's on_subscribe and on_unsubscribe callbacks. Resolve
+        # the future at once, not in a task: a socket close handled in the same
+        # loop step would otherwise fail it first.
         pending = self._pending_acks.get(mid)
         if pending and not pending[0].done():
             pending[0].set_result(None)
@@ -559,6 +548,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                     self._DISCONNECT_TIMEOUT,
                 )
                 self._sock_close()  # type: ignore[attr-defined]
+                # As for a lost connection: the broker did not get DISCONNECT.
+                self._do_on_disconnect(paho.MQTT_ERR_CONN_LOST)  # type: ignore[attr-defined]
                 return
             await asyncio.sleep(0.01)
 
@@ -825,12 +816,15 @@ class _Listeners:
         is_high_pri: bool = False,
     ) -> Callable[[], None]:
         """Add on_subscribe async listener."""
+        self._set_on_subscribe_forwarder()
+        return self._add_async_listener(_EventType.ON_SUBSCRIBE, callback, is_high_pri)
 
+    def _set_on_subscribe_forwarder(self) -> None:
         def forwarder(*args: Any) -> None:
+            self._client._on_ack(args[2])
             self._async_forwarder(_EventType.ON_SUBSCRIBE, *args)
 
         paho.Client.on_subscribe.fset(self._client, forwarder)
-        return self._add_async_listener(_EventType.ON_SUBSCRIBE, callback, is_high_pri)
 
     def add_on_unsubscribe(
         self,
@@ -846,14 +840,17 @@ class _Listeners:
         MQTT v3 callbacks get (client, userdata, mid), MQTT v5 callbacks also
         get properties and reason codes.
         """
-
-        def forwarder(*args: Any) -> None:
-            self._async_forwarder(_EventType.ON_UNSUBSCRIBE, *args)
-
-        paho.Client.on_unsubscribe.fset(self._client, forwarder)
+        self._set_on_unsubscribe_forwarder()
         return self._add_async_listener(
             _EventType.ON_UNSUBSCRIBE, callback, is_high_pri
         )
+
+    def _set_on_unsubscribe_forwarder(self) -> None:
+        def forwarder(*args: Any) -> None:
+            self._client._on_ack(args[2])
+            self._async_forwarder(_EventType.ON_UNSUBSCRIBE, *args)
+
+        paho.Client.on_unsubscribe.fset(self._client, forwarder)
 
     def add_on_publish(
         self,

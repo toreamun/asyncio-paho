@@ -691,13 +691,16 @@ async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog)
     proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
     await proxy.start()
     logs: list[str] = []
+    disconnects: list[int] = []
     try:
         async with AsyncioPahoClient() as client:
             client.on_log = lambda _c, _u, _level, buf: logs.append(buf)
+            client.on_disconnect = lambda _c, _u, rc: disconnects.append(rc)
             await client.asyncio_connect("127.0.0.1", proxy.port)
             proxy.stop_reading_from_client = True
-            for _ in range(100):
-                client.publish("asyncio-paho/test", b"x" * 50000, qos=0)
+            # Far more than the socket buffers between client and proxy hold.
+            for _ in range(200):
+                client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
             sock = client.socket()
             loop = asyncio.get_running_loop()
             started = loop.time()
@@ -709,6 +712,9 @@ async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog)
     assert any("DISCONNECT" in line and "timeout" in line.lower() for line in logs), (
         logs
     )
+    # Not 0: the DISCONNECT was not sent, so the broker sees a lost connection.
+    assert len(disconnects) == 1
+    assert disconnects[0] != paho.MQTT_ERR_SUCCESS
 
 
 @pytest.mark.asyncio
@@ -774,3 +780,29 @@ async def test_publish_while_exit_waits_for_socket_does_not_hang(monkeypatch):
 
     assert done, "a QoS 1 publish started during exit hangs"
     assert isinstance(late_publish[0].exception(), AsyncioMqttPublishError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_ack_received_just_before_socket_close_succeeds():
+    """A SUBACK handled in the same loop step as a socket close is not lost."""
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(0, 1)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.discard_from_target = True  # Deliver the SUBACK by hand below.
+            task = asyncio.create_task(
+                client.asyncio_subscribe(f"asyncio-paho/test/{uuid.uuid4()}")
+            )
+            await _wait_until(lambda: bool(client._pending_acks))
+            (mid,) = client._pending_acks
+            # What Paho does when it reads a SUBACK and then loses the connection
+            # in the same loop step.
+            client.on_subscribe(client, None, mid, (0,))
+            client._sock_close()
+            proxy.discard_from_target = False
+            assert await asyncio.wait_for(task, 5) == (paho.MQTT_ERR_SUCCESS, mid)
+    finally:
+        await proxy.close()
