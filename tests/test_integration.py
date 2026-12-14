@@ -17,6 +17,7 @@ import pytest
 from asyncio_paho import AsyncioPahoClient
 from asyncio_paho.client import (
     AsyncioMqttAuthError,
+    AsyncioMqttConnectError,
     AsyncioMqttPublishError,
     AsyncioMqttSubscribeError,
     AsyncioMqttUnsubscribeError,
@@ -806,8 +807,8 @@ async def test_ack_received_just_before_socket_close_succeeds():
             task = asyncio.create_task(
                 client.asyncio_subscribe(f"asyncio-paho/test/{uuid.uuid4()}")
             )
-            await _wait_until(lambda: bool(client._pending_acks))
-            (mid,) = client._pending_acks
+            await _wait_until(lambda: bool(client._pending_calls))
+            ((_, mid),) = client._pending_calls
             # What Paho does when it reads a SUBACK and then loses the connection
             # in the same loop step.
             client.on_subscribe(client, None, mid, (0,))
@@ -930,3 +931,133 @@ async def test_exit_timeout_finishes_when_on_disconnect_raises(monkeypatch):
         assert listener_done
     finally:
         await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_disconnect_closes_stuck_socket_and_fails_pending_calls(monkeypatch):
+    """disconnect() outside exit closes the socket after the timeout.
+
+    Without it, calls waiting for the broker would wait forever: disconnect()
+    stops the keepalive check that would find a broker that stopped answering.
+    """
+    monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.discard_from_target = True  # No PUBACK or SUBACK.
+            proxy.stop_reading_from_client = True
+            publish = asyncio.create_task(client.asyncio_publish(topic, b"x", qos=1))
+            subscribe = asyncio.create_task(client.asyncio_subscribe(topic))
+            await asyncio.sleep(0)
+            for _ in range(200):
+                client.publish(topic, b"x" * 200000, qos=0)
+            sock = client.socket()
+            client.disconnect()
+            done, _ = await asyncio.wait([publish, subscribe], timeout=3)
+            assert sock.fileno() == -1, "the socket was not closed"
+    finally:
+        await proxy.close()
+
+    assert len(done) == 2, "calls still wait after disconnect()"
+    assert isinstance(publish.exception(), AsyncioMqttPublishError)
+    assert isinstance(subscribe.exception(), AsyncioMqttSubscribeError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_publish_after_exit_raises_at_once():
+    """A QoS 1 publish after exit raises, also when Paho would queue it.
+
+    Paho queues a message without a connection when too many are in flight,
+    and returns success: the message then waits for a reconnect that will not
+    come.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.max_inflight_messages_set(1)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.discard_from_target = True  # No PUBACK: the message stays in flight.
+            first = asyncio.create_task(client.asyncio_publish(topic, b"1", qos=1))
+            await asyncio.sleep(0.1)
+        with pytest.raises(AsyncioMqttPublishError):
+            await asyncio.wait_for(client.asyncio_publish(topic, b"2", qos=1), 3)
+    finally:
+        await proxy.close()
+    assert isinstance(first.exception(), AsyncioMqttPublishError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_connect_raises_when_connection_is_lost_before_connack():
+    """asyncio_connect raises when the connection is lost and not retried."""
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient(reconnect_on_failure=False) as client:
+            proxy.discard_from_target = True  # No CONNACK.
+            connect = asyncio.create_task(
+                client.asyncio_connect("127.0.0.1", proxy.port)
+            )
+            await _wait_until(lambda: client.socket() is not None)
+            await asyncio.sleep(0.1)
+            proxy.drop()
+            with pytest.raises(AsyncioMqttConnectError, match="lost"):
+                await asyncio.wait_for(connect, 5)
+    finally:
+        await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_connect_raises_on_disconnect():
+    """asyncio_connect raises when the client disconnects before the CONNACK."""
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            proxy.discard_from_target = True  # No CONNACK.
+            connect = asyncio.create_task(
+                client.asyncio_connect("127.0.0.1", proxy.port)
+            )
+            await _wait_until(lambda: client.socket() is not None)
+            client.disconnect()
+            with pytest.raises(AsyncioMqttConnectError, match="disconnected"):
+                await asyncio.wait_for(connect, 5)
+    finally:
+        await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_calls_pending_at_disconnect_fail_when_connecting_again():
+    """Calls that wait when the client disconnects fail, also if it connects again."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.discard_from_target = True  # No PUBACK.
+            qos1 = asyncio.create_task(client.asyncio_publish(topic, b"1", qos=1))
+            qos0 = asyncio.create_task(
+                client.asyncio_publish(topic, b"x" * 200000, qos=0)
+            )
+            await asyncio.sleep(0)
+            client.disconnect()
+            proxy.discard_from_target = False
+            await asyncio.wait_for(client.asyncio_connect("127.0.0.1", proxy.port), 5)
+            done, _ = await asyncio.wait([qos1, qos0], timeout=3)
+    finally:
+        await proxy.close()
+
+    assert len(done) == 2
+    for task in (qos1, qos0):
+        assert isinstance(task.exception(), AsyncioMqttPublishError)
+        assert "disconnected" in str(task.exception())

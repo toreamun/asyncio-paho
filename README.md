@@ -55,7 +55,7 @@ async with AsyncioPahoClient() as client:
     # do mqtt stuff - client.Disconnect() is called when exiting context.
 ```
 
-When exiting the context, the client disconnects and waits until queued packets and the DISCONNECT are sent, for up to 5 seconds, and then closes the connection. It also waits for async listeners still handling events received before the disconnect. QoS 1 and 2 messages beyond Paho's limit of messages in flight (`max_inflight_messages_set()`, 20 by default) are not sent before the disconnect; `asyncio_publish()` raises `AsyncioMqttPublishError` for them.
+When exiting the context, the client disconnects and waits until queued packets and the DISCONNECT are sent and the connection is closed. `disconnect()` closes the connection itself if this takes more than 5 seconds, for example when the broker has stopped reading. Exit also waits for async listeners still handling events received before the disconnect. QoS 1 and 2 messages beyond Paho's limit of messages in flight (`max_inflight_messages_set()`, 20 by default) are not sent before the disconnect; `asyncio_publish()` raises `AsyncioMqttPublishError` for them.
 
 ### Windows
 
@@ -78,7 +78,7 @@ The client has some additional async features (functions prefixed with `asyncio_
 
 ### asyncio_connect
 
-The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#connect) is blocking. Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) is not blocking, but returns before the connect is complete. Use `asyncio_connect()` to wait for connect to complete without blocking. This function also throws exception on connect failure. Please note that `asyncio_connect()` cannot be used together with `on_connect` /`on_connect_fail` (use `asyncio_add_on_connect_listener` and `asyncio_add_on_connect_fail_listener` instead of `on_connect` and `on_connect_fail`).
+The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#connect) is blocking. Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) is not blocking, but returns before the connect is complete. Use `asyncio_connect()` to wait for connect to complete without blocking. This function also throws exception on connect failure: `AsyncioMqttConnectError` (or its subclass `AsyncioMqttAuthError`) when the broker refuses the connection, and also when the connection is not established because the client disconnects, or the connection is lost and the client does not reconnect. Please note that `asyncio_connect()` cannot be used together with `on_connect` /`on_connect_fail` (use `asyncio_add_on_connect_listener` and `asyncio_add_on_connect_fail_listener` instead of `on_connect` and `on_connect_fail`).
 
 ```python
 async with AsyncioPahoClient() as client:
@@ -127,7 +127,8 @@ await client.asyncio_publish("mytopic", "payload", qos=1)
 It raises `AsyncioMqttPublishError` (a subclass of `RuntimeError`) when the message will not be published:
 
 - a QoS 0 message that was not sent when the connection was lost
-- a QoS 1 or 2 message that was not acknowledged when the client disconnected or stopped reconnecting. The broker may still have received it.
+- a QoS 1 or 2 message that was not acknowledged when the client disconnected or stopped reconnecting, also if the client connects again later. The broker may still have received it.
+- any message published after the client disconnected or stopped reconnecting, until it connects again.
 
 QoS 1 and 2 messages are sent again after a reconnect, so `asyncio_publish()` waits through a reconnect. As with Paho's `publish()`, a `RuntimeError` is raised if the client is not connected when the message is published.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import socket
 import sys
 import time
@@ -62,14 +63,17 @@ def _result_code_value(result_code: int | paho.ReasonCodes) -> int:
 class AsyncioMqttConnectError(MQTTException):  # type: ignore
     """MQTT connect error."""
 
-    def __init__(self, result_code: int | paho.ReasonCodes):
+    def __init__(self, result_code: int | paho.ReasonCodes, message: str | None = None):
         """Initialize AsyncioMqttConnectError.
 
         result_code is the int result code (MQTT 3.1.1) or the ReasonCodes
-        (MQTT 5) of the CONNACK. It is kept as an int in self.result_code.
+        (MQTT 5) of the CONNACK, or a Paho error code such as MQTT_ERR_CONN_LOST
+        when there was no CONNACK. It is kept as an int in self.result_code.
         """
         self.result_code = _result_code_value(result_code)
-        if isinstance(result_code, paho.ReasonCodes):
+        if message is not None:
+            self.message = message
+        elif isinstance(result_code, paho.ReasonCodes):
             self.message = f"Connection refused - {result_code}"
         else:
             self.message = CONNECTION_ERROR_CODES.get(
@@ -98,10 +102,32 @@ class AsyncioMqttUnsubscribeError(RuntimeError):
     """The unsubscription was not acknowledged by the broker."""
 
 
+class _PendingCall:
+    """An asyncio_* call that waits for an answer from the broker."""
+
+    __slots__ = ("error", "future", "info", "resendable")
+
+    def __init__(
+        self,
+        future: asyncio.Future[Any],
+        error: Callable[[str], Exception],
+        resendable: bool,
+        info: paho.MQTTMessageInfo | None = None,
+    ) -> None:
+        self.future = future
+        # Creates the exception for the reason the answer will not come.
+        self.error = error
+        # Paho tries again after a reconnect: a QoS 1 or 2 message, or CONNECT.
+        self.resendable = resendable
+        # The message of a publish: a QoS 0 message is published when sent.
+        self.info = info
+
+
 class AsyncioPahoClient(paho.Client):  # type: ignore
     """Paho MQTT Client using asyncio for connection loop."""
 
-    # Seconds that exit waits for queued packets and DISCONNECT to be sent.
+    # Seconds that disconnect() waits for queued packets and DISCONNECT to be
+    # sent, before it closes the socket.
     _DISCONNECT_TIMEOUT = 5.0
 
     def __init__(
@@ -129,8 +155,13 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._is_disconnecting = False
         self._is_connect_async = False
         self._connect_ex: Exception | None = None
-        self._connect_callback_ex: Exception | None = None
         self._loop_misc_task: asyncio.Task[None] | None = None
+        # Why the client will not deliver anything until it connects again:
+        # set when it disconnects or stops reconnecting.
+        self._stopped_reason: str | None = None
+        # Closes the socket if disconnect() cannot send DISCONNECT in time.
+        self._disconnect_task: asyncio.Task[Exception | None] | None = None
+        self._disconnect_sock: Any = None
 
         self._asyncio_listeners = _Listeners(self, self._event_loop, self._log)
         # Paho also reads its private callback attribute to decide whether to
@@ -142,15 +173,11 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         paho.Client.on_socket_unregister_write.fset(
             self, self._on_socket_unregister_write_asyncio
         )
-        # Messages that asyncio_publish waits for, by message id.
-        self._pending_publishes: dict[
-            int, tuple[asyncio.Future[int], paho.MQTTMessageInfo, int]
-        ] = {}
-        # SUBSCRIBE and UNSUBSCRIBE requests that asyncio_subscribe and
-        # asyncio_unsubscribe wait for an ack of, by message id.
-        self._pending_acks: dict[
-            int, tuple[asyncio.Future[None], type[RuntimeError], str]
-        ] = {}
+        # The asyncio_* calls that wait for an answer from the broker, by
+        # ("publish", mid), ("ack", mid) for SUBSCRIBE and UNSUBSCRIBE, and
+        # ("connect", number).
+        self._pending_calls: dict[tuple[str, int], _PendingCall] = {}
+        self._connect_numbers = itertools.count()
         # Write callbacks set by the user. See the on_socket_* properties.
         self._user_on_socket_register_write: SocketCallback | None = None
         self._user_on_socket_unregister_write: SocketCallback | None = None
@@ -165,13 +192,16 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         """Exit context.
 
         Disconnect, and wait until queued packets and DISCONNECT are sent and
-        the socket is closed. Then wait for the network loop task and for the
-        listener tasks that were started for events received before the
-        disconnect.
+        the socket is closed, for up to _DISCONNECT_TIMEOUT seconds. Then wait
+        for the network loop task and for the listener tasks that were started
+        for events received before the disconnect.
         """
         loop_misc_task = self._loop_misc_task
         self.disconnect()
-        on_disconnect_ex = await self._wait_for_socket_closed()
+        on_disconnect_ex = None
+        if self._disconnect_task is not None:
+            # Shielded, so that the socket is closed also if exit is cancelled.
+            on_disconnect_ex = await asyncio.shield(self._disconnect_task)
         if loop_misc_task:
             # The task logs its own exception, see _on_loop_misc_done.
             await asyncio.gather(loop_misc_task, return_exceptions=True)
@@ -226,6 +256,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         This is a non-blocking connect call that can be used to provide very quick start.
         """
         self._check_event_loop_supported()
+        self._start_delivering()
         self._is_connect_async = True
         self._ensure_loop_misc_started()  # loop must be started for connect to proceed
         super().connect_async(
@@ -237,14 +268,29 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         reasoncode: paho.ReasonCodes = None,
         properties: paho.Properties | None = None,
     ) -> int:
-        """Disconnect a connected client from the broker."""
+        """Disconnect a connected client from the broker.
+
+        Queued packets and DISCONNECT are sent, and the socket is closed after
+        _DISCONNECT_TIMEOUT seconds if that takes longer.
+        """
+        reason = "the client disconnected"
         self._is_disconnecting = True
+        self._stopped_reason = reason
         result: int = super().disconnect(reasoncode, properties)
-        # With a socket, Paho first sends what is queued, then DISCONNECT, and
-        # then closes the socket: what is not confirmed by then fails when it
-        # closes. Without a socket, nothing more will be confirmed.
-        if self._sock is None:  # type: ignore[attr-defined]
-            self._fail_pending("the client disconnected", only_qos0=False)
+        # The client stops connecting.
+        self._fail_pending(reason, kind="connect")
+        sock = self._sock  # type: ignore[attr-defined]
+        if sock is None:
+            # Nothing more will be confirmed.
+            self._fail_pending(reason)
+        elif sock is not self._disconnect_sock or self._disconnect_task is None:
+            # Paho first sends what is queued, then DISCONNECT, and then closes
+            # the socket: what is not confirmed by then fails when it closes.
+            self._disconnect_sock = sock
+            self._disconnect_task = self._event_loop.create_task(
+                self._close_socket_after_timeout(sock)
+            )
+            self._disconnect_task.add_done_callback(self._on_disconnect_task_done)
         if self._loop_misc_task:
             self._loop_misc_task.cancel()
             self._loop_misc_task = None
@@ -261,11 +307,12 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         properties: paho.Properties | None = None,
         ignore_connect_error: bool = False,
     ) -> Any | None:
-        """Connect to a remote broker asynchronously and return when done."""
-        connect_future: asyncio.Future[int] = self._event_loop.create_future()
-        self._connect_callback_ex = None
-        self._connect_callback_ex = None
+        """Connect to a remote broker asynchronously and return when done.
 
+        Raises AsyncioMqttConnectError if the broker refuses the connection,
+        or if the connection is not established: when the client disconnects,
+        or the connection is lost and the client does not reconnect.
+        """
         if self.on_connect not in (
             None,
             self._asyncio_listeners._on_connect_forwarder,
@@ -278,37 +325,32 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                 "Use asyncio_listeners instead of setting on_connect."
             )
 
-        async def connect_callback(*args: Any) -> None:
-            nonlocal connect_future
-            if self._connect_callback_ex or self._connect_ex:
-                connect_exception = self._connect_ex or self._connect_callback_ex
-                assert connect_exception
-                connect_future.set_exception(connect_exception)
-            else:
-                result_code = args[3]
-                connect_future.set_result(result_code)
-
-        unsubscribe_connect = self.asyncio_listeners.add_on_connect(
-            connect_callback, is_high_pri=True
+        self._asyncio_listeners._set_on_connect_forwarder()
+        self.connect_async(
+            host, port, keepalive, bind_address, bind_port, clean_start, properties
         )
-        unsubscribe_connect_fail = self.asyncio_listeners.add_on_connect_fail(
-            connect_callback, is_high_pri=True
+        call = _PendingCall(
+            self._event_loop.create_future(),
+            lambda reason: AsyncioMqttConnectError(
+                paho.MQTT_ERR_CONN_LOST, f"Connection was not established: {reason}"
+            ),
+            # The client tries again after a lost connection, if it reconnects.
+            resendable=True,
         )
-        try:
-            self.connect_async(
-                host, port, keepalive, bind_address, bind_port, clean_start, properties
-            )
+        result_code = await self._wait_for_answer(
+            ("connect", next(self._connect_numbers)), call
+        )
 
-            result_code = await connect_future
+        if not ignore_connect_error and result_code != paho.MQTT_ERR_SUCCESS:
+            self.disconnect(result_code, properties)
+            raise connect_result_code_to_exception(result_code)
 
-            if not ignore_connect_error and result_code != paho.MQTT_ERR_SUCCESS:
-                self.disconnect(result_code, properties)
-                raise connect_result_code_to_exception(result_code)
+        return result_code
 
-            return result_code
-        finally:
-            unsubscribe_connect()
-            unsubscribe_connect_fail()
+    def _on_connack(self, result_code: int | paho.ReasonCodes) -> None:
+        # Called from Paho's on_connect callback.
+        for key in [key for key in self._pending_calls if key[0] == "connect"]:
+            self._answer(key, result_code)
 
     async def asyncio_publish(
         self,
@@ -324,14 +366,16 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         QoS 0 message that was not sent when the connection was lost, or a QoS 1
         or 2 message that was not acknowledged when the client disconnected or
         stopped reconnecting. QoS 1 and 2 messages are sent again after a
-        reconnect.
+        reconnect. Also raises it at once after the client disconnected or
+        stopped reconnecting, until it connects again.
         """
-        published_future: asyncio.Future[int] = self._event_loop.create_future()
+        if self._stopped_reason is not None:
+            raise AsyncioMqttPublishError(
+                f"The message was not published: {self._stopped_reason}"
+            )
 
         async def on_publish(client: paho.Client, userdata: Any, mid: int) -> None:
-            pending = self._pending_publishes.get(mid)
-            if pending and not pending[0].done():
-                pending[0].set_result(mid)
+            self._answer(("publish", mid), mid)
 
         unsubscribe = self.asyncio_listeners.add_on_publish(
             on_publish, is_high_pri=True
@@ -341,41 +385,60 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             # Raises if Paho did not accept the message, e.g. when not connected.
             if info.is_published():
                 return info.mid
-            self._pending_publishes[info.mid] = (published_future, info, qos)
-            try:
-                return await published_future
-            finally:
-                # Paho reuses message ids, so only remove our own entry.
-                if (
-                    self._pending_publishes.get(info.mid, (None,))[0]
-                    is published_future
-                ):
-                    del self._pending_publishes[info.mid]
+            mid = info.mid
+            call = _PendingCall(
+                self._event_loop.create_future(),
+                lambda reason: AsyncioMqttPublishError(
+                    f"Message {mid} was not confirmed as published: {reason}"
+                ),
+                resendable=qos > 0,
+                info=info,
+            )
+            result: int = await self._wait_for_answer(("publish", mid), call)
+            return result
         finally:
             unsubscribe()
 
-    def _fail_pending(self, reason: str, only_qos0: bool) -> None:
-        """Fail the asyncio_* calls that wait for a broker answer that will not come.
+    async def _wait_for_answer(self, key: tuple[str, int], call: _PendingCall) -> Any:
+        """Register call, and wait for its answer or for the reason it will not come."""
+        self._pending_calls[key] = call
+        try:
+            return await call.future
+        finally:
+            # Paho reuses message ids, so only remove our own entry.
+            if self._pending_calls.get(key) is call:
+                del self._pending_calls[key]
 
-        only_qos0 is true when the client will reconnect: Paho then sends QoS 1
-        and 2 messages again, but not QoS 0 messages, SUBSCRIBE or UNSUBSCRIBE.
+    def _answer(self, key: tuple[str, int], result: Any) -> None:
+        call = self._pending_calls.get(key)
+        if call is not None and not call.future.done():
+            call.future.set_result(result)
+
+    def _fail_pending(
+        self, reason: str, keep_resendable: bool = False, kind: str | None = None
+    ) -> None:
+        """Fail the asyncio_* calls that wait for an answer that will not come.
+
+        keep_resendable is true when the client will reconnect: Paho then sends
+        QoS 1 and 2 messages again and connects again, but does not send QoS 0
+        messages, SUBSCRIBE or UNSUBSCRIBE again. kind limits it to one kind.
         """
-        self._fail_pending_publishes(reason, only_qos0)
-        for mid, (future, error, request) in list(self._pending_acks.items()):
-            if not future.done():
-                future.set_exception(
-                    error(f"{request} {mid} was not acknowledged: {reason}")
-                )
-
-    def _fail_pending_publishes(self, reason: str, only_qos0: bool) -> None:
-        for future, info, qos in list(self._pending_publishes.values()):
-            if future.done() or info.is_published() or (only_qos0 and qos > 0):
+        for key, call in list(self._pending_calls.items()):
+            if call.future.done() or (keep_resendable and call.resendable):
                 continue
-            future.set_exception(
-                AsyncioMqttPublishError(
-                    f"Message {info.mid} was not confirmed as published: {reason}"
-                )
-            )
+            if kind is not None and key[0] != kind:
+                continue
+            if call.info is not None and call.info.is_published():
+                continue
+            call.future.set_exception(call.error(reason))
+
+    def _start_delivering(self) -> None:
+        """Called when the client connects, also after a disconnect."""
+        if self._stopped_reason is not None:
+            # Calls that waited when the client stopped fail, also if Paho sends
+            # their messages again on the new connection.
+            self._fail_pending(self._stopped_reason)
+            self._stopped_reason = None
 
     async def asyncio_subscribe(
         self,
@@ -420,9 +483,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # Called from Paho's on_subscribe and on_unsubscribe callbacks. Resolve
         # the future at once, not in a task: a socket close handled in the same
         # loop step would otherwise fail it first.
-        pending = self._pending_acks.get(mid)
-        if pending and not pending[0].done():
-            pending[0].set_result(None)
+        self._answer(("ack", mid), None)
 
     async def _wait_for_ack(
         self, mid: int, error: type[RuntimeError], request: str
@@ -432,14 +493,12 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         Paho does not send SUBSCRIBE or UNSUBSCRIBE again after a reconnect, so
         the ack will not arrive once the connection is lost.
         """
-        future: asyncio.Future[None] = self._event_loop.create_future()
-        self._pending_acks[mid] = (future, error, request)
-        try:
-            await future
-        finally:
-            # Paho reuses message ids, so only remove our own entry.
-            if self._pending_acks.get(mid, (None,))[0] is future:
-                del self._pending_acks[mid]
+        call = _PendingCall(
+            self._event_loop.create_future(),
+            lambda reason: error(f"{request} {mid} was not acknowledged: {reason}"),
+            resendable=False,
+        )
+        await self._wait_for_answer(("ack", mid), call)
 
     def user_data_set(self, userdata: Any) -> None:
         """Set the user data variable passed to callbacks. May be any data type."""
@@ -466,6 +525,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     def reconnect(self) -> int:
         """Reconnect the client after a disconnect. See Paho Client."""
+        self._start_delivering()
         try:
             result: int = super().reconnect()
         finally:
@@ -499,13 +559,13 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # usually no remove_reader() either.
         with contextlib.suppress(NotImplementedError):
             self._event_loop.remove_reader(sock)
-        if self._is_disconnecting:
-            self._fail_pending("the client disconnected", only_qos0=False)
+        if self._stopped_reason is not None:
+            self._fail_pending(self._stopped_reason)
         else:
             # Paho drops QoS 0 messages that were not sent, and sends QoS 1 and
             # 2 messages again after a reconnect.
             self._fail_pending(
-                "the connection was lost", only_qos0=self._reconnect_on_failure
+                "the connection was lost", keep_resendable=self._reconnect_on_failure
             )
 
     def _on_socket_register_write_asyncio(
@@ -526,32 +586,42 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         if self._user_on_socket_unregister_write:
             self._user_on_socket_unregister_write(client, userdata, sock)
 
-    async def _wait_for_socket_closed(self) -> Exception | None:
-        """Wait until the socket is closed, and close it after a timeout.
+    async def _close_socket_after_timeout(self, sock: Any) -> Exception | None:
+        """Close sock if it is still open after _DISCONNECT_TIMEOUT seconds.
 
-        Return an exception that on_disconnect raised when called here.
+        Return an exception that on_disconnect raised when called here, for
+        exit to raise.
         """
         # The event loop writes the queued packets, and Paho closes the socket
         # when DISCONNECT is written. Close it if that takes too long, e.g. when
-        # the broker stops reading, so that the socket does not leak.
+        # the broker stops reading, so that the socket does not leak and calls
+        # waiting for the broker fail.
         deadline = self._event_loop.time() + self._DISCONNECT_TIMEOUT
         # _sock and _sock_close are private Paho API, not in paho-mqtt-stubs.
-        while self._sock is not None:  # type: ignore[attr-defined]
+        while self._sock is sock:  # type: ignore[attr-defined]
             if self._event_loop.time() >= deadline:
                 self._log(
                     paho.MQTT_LOG_WARNING,
                     "Timeout sending DISCONNECT after %s seconds, closing the socket",
                     self._DISCONNECT_TIMEOUT,
                 )
-                self._sock_close()
-                # Paho reports a connection lost while disconnecting with 0.
                 try:
+                    self._sock_close()
+                    # Paho reports a connection lost while disconnecting with 0.
                     self._do_on_disconnect(paho.MQTT_ERR_SUCCESS)  # type: ignore[attr-defined]
-                except Exception as ex:  # noqa: BLE001 - raised after the exit
+                except Exception as ex:  # noqa: BLE001 - raised by exit
+                    self._log(
+                        paho.MQTT_LOG_ERR, "Caught exception in on_disconnect: %r", ex
+                    )
                     return ex
                 return None
             await asyncio.sleep(0.01)
         return None
+
+    def _on_disconnect_task_done(self, task: asyncio.Task[Exception | None]) -> None:
+        if task is self._disconnect_task:
+            self._disconnect_task = None
+            self._disconnect_sock = None
 
     def _check_event_loop_supported(self) -> None:
         """Fail early on the Windows ProactorEventLoop."""
@@ -586,10 +656,11 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             )
         # The client does not reconnect without this task, so messages waiting
         # for a reconnect will not be published. Skip this if disconnect()
-        # stopped the task (it fails the publishes itself and clears the task),
-        # or if a newer task replaced it for a new connection.
+        # stopped the task (it fails the calls itself and clears the task), or
+        # if a newer task replaced it for a new connection.
         if task is self._loop_misc_task:
-            self._fail_pending("the client stopped reconnecting", only_qos0=False)
+            self._stopped_reason = "the client stopped reconnecting"
+            self._fail_pending(self._stopped_reason)
 
     async def _loop_misc(self) -> None:
         try:
@@ -600,6 +671,9 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                     self.reconnect()
                 except Exception as ex:
                     self._connect_ex = ex
+                    for key, call in list(self._pending_calls.items()):
+                        if key[0] == "connect" and not call.future.done():
+                            call.future.set_exception(ex)
                     # A socket may be open if the failure came after Paho opened
                     # it, e.g. when add_reader() is not supported. Let Paho close
                     # it, so that disconnect() does not use it and it does not
@@ -758,12 +832,13 @@ class _Listeners:
         paho.Client.on_connect.fset(self._client, self._on_connect_forwarder)
         return self._add_async_listener(_EventType.ON_CONNECT, callback, is_high_pri)
 
+    def _set_on_connect_forwarder(self) -> None:
+        paho.Client.on_connect.fset(self._client, self._on_connect_forwarder)
+
     def _on_connect_forwarder(self, *args: Any) -> None:
-        self._client._connect_callback_ex = None
-        try:
-            self._async_forwarder(_EventType.ON_CONNECT, *args)
-        except Exception as ex:  # noqa: BLE001 - re-raised by asyncio_connect
-            self._client._connect_callback_ex = ex
+        # The result code of the CONNACK, an int or a ReasonCodes.
+        self._client._on_connack(args[3])
+        self._async_forwarder(_EventType.ON_CONNECT, *args)
 
     def add_on_connect_fail(
         self,

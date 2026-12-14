@@ -27,6 +27,9 @@ async def tcp_server_port() -> AsyncIterator[int]:
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         writers.append(writer)
         await reader.read()
+        # Also when the client closed the connection before teardown closed
+        # the writers: Server.wait_closed() waits for all connections.
+        writer.close()
 
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     yield server.sockets[0].getsockname()[1]
