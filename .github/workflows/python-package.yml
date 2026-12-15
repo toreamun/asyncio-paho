@@ -26,8 +26,6 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-24.04
-    # Not yet required: mypy --strict reports errors in the existing code.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
