@@ -1095,6 +1095,113 @@ async def test_failed_blocking_connect_does_not_retry_in_background():
 
 @pytest.mark.asyncio
 @pytest.mark.broker
+async def test_user_ack_callbacks_are_kept_with_asyncio_calls():
+    """asyncio_* calls do not replace on_publish, on_subscribe or on_unsubscribe."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    calls: list[str] = []
+    async with AsyncioPahoClient() as client:
+        client.on_publish = lambda c, u, mid: calls.append("publish")
+        client.on_subscribe = lambda c, u, mid, qos: calls.append("subscribe")
+        client.on_unsubscribe = lambda c, u, mid: calls.append("unsubscribe")
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_subscribe(topic)
+        await client.asyncio_publish(topic, b"x", qos=1)
+        await client.asyncio_publish(topic, b"y", qos=0)
+        await client.asyncio_unsubscribe(topic)
+
+    assert calls == ["subscribe", "publish", "publish", "unsubscribe"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_calls_work_with_async_listeners():
+    """asyncio_* calls work when async listeners replace the Paho callbacks."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    events: list[str] = []
+
+    async def listener(*args: Any) -> None:
+        events.append("listener")
+
+    async with AsyncioPahoClient() as client:
+        client.asyncio_listeners.add_on_publish(listener)
+        client.asyncio_listeners.add_on_subscribe(listener)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await asyncio.wait_for(client.asyncio_subscribe(topic), 5)
+        await asyncio.wait_for(client.asyncio_publish(topic, b"x", qos=1), 5)
+        await _wait_until(lambda: len(events) == 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_calls_complete_when_user_sets_callbacks_meanwhile():
+    """Setting on_publish or on_subscribe does not stop pending calls."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        publish = asyncio.create_task(client.asyncio_publish(topic, b"x", qos=1))
+        subscribe = asyncio.create_task(client.asyncio_subscribe(topic))
+        await asyncio.sleep(0)
+        client.on_publish = lambda c, u, mid: None
+        client.on_subscribe = lambda c, u, mid, qos: None
+        assert isinstance(await asyncio.wait_for(publish, 5), int)
+        result = await asyncio.wait_for(subscribe, 5)
+        assert result is not None
+        assert result[0] == paho.MQTT_ERR_SUCCESS
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_user_callback_that_calls_the_previous_one_works():
+    """A callback that wraps the one read from the property works.
+
+    Reading the property gives the client's callback, which answers the
+    asyncio_* calls: calling it again does no harm, and does not call the
+    user's callback again without end.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    calls: list[str] = []
+    async with AsyncioPahoClient() as client:
+        client.on_publish = lambda c, u, mid: calls.append("first")
+        previous = client.on_publish
+
+        def wrapper(c: paho.Client, u: Any, mid: int) -> None:
+            calls.append("wrapper")
+            previous(c, u, mid)
+
+        client.on_publish = wrapper
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await asyncio.wait_for(client.asyncio_publish(topic, b"x", qos=1), 5)
+        client.on_publish = None
+        await asyncio.wait_for(client.asyncio_publish(topic, b"x", qos=1), 5)
+    assert calls == ["wrapper"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_subclass_that_sets_ack_callbacks_in_init_works():
+    """A subclass sets on_publish, on_subscribe and on_unsubscribe in __init__."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    calls: list[str] = []
+
+    class Client(AsyncioPahoClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_publish = lambda c, u, mid: calls.append("publish")
+            self.on_subscribe = lambda c, u, mid, qos: calls.append("subscribe")
+            self.on_unsubscribe = lambda c, u, mid: calls.append("unsubscribe")
+
+    async with Client() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await asyncio.wait_for(client.asyncio_subscribe(topic), 5)
+        await asyncio.wait_for(client.asyncio_publish(topic, b"0", qos=0), 5)
+        await asyncio.wait_for(client.asyncio_publish(topic, b"1", qos=1), 5)
+        await asyncio.wait_for(client.asyncio_publish(topic, b"2", qos=2), 5)
+        await asyncio.wait_for(client.asyncio_unsubscribe(topic), 5)
+    assert calls == ["subscribe", "publish", "publish", "publish", "unsubscribe"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
 async def test_asyncio_connect_again_on_connected_client_reconnects():
     """asyncio_connect on a connected client connects again, as connect_async."""
     opened: list[Any] = []
@@ -1334,3 +1441,66 @@ async def test_tls_data_buffered_by_ssl_is_read(tls_broker: Callable[..., int]):
         second = asyncio.create_task(client.asyncio_subscribe("b"))
         await asyncio.wait_for(asyncio.gather(first, second), 3)
     assert len(received) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_subclass_that_hides_an_ack_callback_gets_a_clear_error():
+    """A subclass attribute named on_publish, on_subscribe or on_unsubscribe.
+
+    It hides the client's callback, so the asyncio_* calls raise instead of
+    waiting forever. Paho still calls a subclass method, as in Paho.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    calls: list[str] = []
+
+    class Client(AsyncioPahoClient):
+        def on_publish(self, client: Any, userdata: Any, mid: int) -> None:
+            calls.append("publish")
+
+        on_subscribe = None
+
+    class Unsubscriber(AsyncioPahoClient):
+        def on_unsubscribe(self, client: Any, userdata: Any, mid: int) -> None:
+            pass
+
+    async with Client() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        with pytest.raises(TypeError, match="on_publish"):
+            await client.asyncio_publish(topic, b"x", qos=1)
+        with pytest.raises(TypeError, match="on_subscribe"):
+            await client.asyncio_subscribe(topic)
+        client.publish(topic, b"x", qos=1)
+        await _wait_until(lambda: calls == ["publish"])
+    with pytest.raises(TypeError, match="on_unsubscribe"):
+        await Unsubscriber().asyncio_unsubscribe(topic)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_write_callback_called_again_by_paho_registers_the_writer():
+    """Paho may call on_socket_register_write while the user's callback runs.
+
+    Here the user's callback writes, which ends in on_socket_unregister_write,
+    whose user callback publishes again. The client must register the writer
+    for that message too.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    sent: list[str] = []
+
+    def on_register_write(c: Any, u: Any, sock: Any) -> None:
+        c.loop_write()
+
+    def on_unregister_write(c: Any, u: Any, sock: Any) -> None:
+        if not sent:
+            sent.append("again")
+            c.publish(topic, b"again", qos=1)
+
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        client.on_socket_register_write = on_register_write
+        client.on_socket_unregister_write = on_unregister_write
+        await asyncio.wait_for(client.asyncio_publish(topic, b"first", qos=1), 5)
+        client.on_socket_register_write = None
+        client.on_socket_unregister_write = None
+        await _wait_until(lambda: not client._out_messages, timeout=5)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import itertools
 import socket
 import sys
@@ -179,9 +180,10 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # ("connect", number).
         self._pending_calls: dict[tuple[str, int], _PendingCall] = {}
         self._connect_numbers = itertools.count()
-        # Write callbacks set by the user. See the on_socket_* properties.
-        self._user_on_socket_register_write: SocketCallback | None = None
-        self._user_on_socket_unregister_write: SocketCallback | None = None
+        # Callbacks set by the user, by name. See the properties below and
+        # _call_user_callback.
+        self._user_callbacks: dict[str, Callable[..., None] | None] = {}
+        self._in_user_callback: set[str] = set()
         # A read of data held by the SSL layer is scheduled.
         self._read_scheduled = False
 
@@ -216,9 +218,10 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     # closes it, in reconnect() and _sock_close() below, not in on_socket_open
     # and on_socket_close: Paho calls those while it holds a lock that is not
     # reentrant, so reconnect() called from a Paho callback would deadlock.
-    # Paho reads on_socket_register_write and on_socket_unregister_write
-    # through these properties, which always return the client's callbacks. A
-    # callback set by the user is called by the client's, after its own work.
+    # Paho reads on_socket_register_write, on_socket_unregister_write,
+    # on_publish, on_subscribe and on_unsubscribe through these properties,
+    # which always return the client's callbacks. A callback set by the user
+    # is called by the client's, after its own work.
 
     @property
     def on_socket_register_write(self) -> SocketCallback:
@@ -227,7 +230,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     @on_socket_register_write.setter
     def on_socket_register_write(self, func: SocketCallback | None) -> None:
-        self._user_on_socket_register_write = func
+        self._user_callbacks["on_socket_register_write"] = func
 
     @property
     def on_socket_unregister_write(self) -> SocketCallback:
@@ -236,7 +239,80 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     @on_socket_unregister_write.setter
     def on_socket_unregister_write(self, func: SocketCallback | None) -> None:
-        self._user_on_socket_unregister_write = func
+        self._user_callbacks["on_socket_unregister_write"] = func
+
+    @property
+    def on_publish(self) -> Callable[..., None]:
+        """Callback called when a message has been sent or acknowledged."""
+        return self._on_publish_asyncio
+
+    @on_publish.setter
+    def on_publish(self, func: Callable[..., None] | None) -> None:
+        self._user_callbacks["on_publish"] = func
+
+    @property
+    def on_subscribe(self) -> Callable[..., None]:
+        """Callback called when the broker acknowledges a subscribe."""
+        return self._on_subscribe_asyncio
+
+    @on_subscribe.setter
+    def on_subscribe(self, func: Callable[..., None] | None) -> None:
+        self._user_callbacks["on_subscribe"] = func
+
+    @property
+    def on_unsubscribe(self) -> Callable[..., None]:
+        """Callback called when the broker acknowledges an unsubscribe."""
+        return self._on_unsubscribe_asyncio
+
+    @on_unsubscribe.setter
+    def on_unsubscribe(self, func: Callable[..., None] | None) -> None:
+        self._user_callbacks["on_unsubscribe"] = func
+
+    def _on_publish_asyncio(self, client: paho.Client, userdata: Any, mid: int) -> None:
+        # Paho calls on_publish when it reads the PUBACK or PUBCOMP of a QoS 1
+        # or 2 message, and when it has written a QoS 0 message. Answer at
+        # once, not in a task: a socket close handled in the same loop step
+        # would otherwise fail the call first.
+        self._answer(("publish", mid), mid)
+        self._call_user_callback("on_publish", (client, userdata, mid))
+        self._asyncio_listeners._async_forwarder(
+            _EventType.ON_PUBLISH, client, userdata, mid
+        )
+
+    def _on_subscribe_asyncio(
+        self, client: paho.Client, userdata: Any, mid: int, *args: Any
+    ) -> None:
+        # Paho calls it only for a SUBACK that it could read.
+        self._answer(("ack", mid), None)
+        self._call_user_callback("on_subscribe", (client, userdata, mid, *args))
+        self._asyncio_listeners._async_forwarder(
+            _EventType.ON_SUBSCRIBE, client, userdata, mid, *args
+        )
+
+    def _on_unsubscribe_asyncio(
+        self, client: paho.Client, userdata: Any, mid: int, *args: Any
+    ) -> None:
+        self._answer(("ack", mid), None)
+        self._call_user_callback("on_unsubscribe", (client, userdata, mid, *args))
+        self._asyncio_listeners._async_forwarder(
+            _EventType.ON_UNSUBSCRIBE, client, userdata, mid, *args
+        )
+
+    def _check_callback_not_hidden(self, name: str) -> None:
+        """Raise if a subclass hides the client's callback property name.
+
+        Paho calls the subclass attribute instead, so the asyncio_* call would
+        never get its answer.
+        """
+        if (
+            inspect.getattr_static(type(self), name)
+            is not vars(AsyncioPahoClient)[name]
+        ):
+            raise TypeError(
+                f"{type(self).__name__} defines {name}, which hides the callback "
+                f"that answers asyncio_* calls. Set it as an attribute instead, "
+                f"for example self.{name} = self.handler in __init__()."
+            )
 
     @property
     def asyncio_listeners(self) -> _Listeners:
@@ -415,35 +491,27 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         raises RuntimeError if the client is not connected, and ValueError if
         the message queue is full.
         """
+        self._check_callback_not_hidden("on_publish")
         if self._stopped_reason is not None:
             raise AsyncioMqttPublishError(
                 f"The message was not published: {self._stopped_reason}"
             )
 
-        async def on_publish(client: paho.Client, userdata: Any, mid: int) -> None:
-            self._answer(("publish", mid), mid)
-
-        unsubscribe = self.asyncio_listeners.add_on_publish(
-            on_publish, is_high_pri=True
+        info = super().publish(topic, payload, qos, retain, properties)
+        # Raises if Paho did not accept the message, e.g. when not connected.
+        if info.is_published():
+            return info.mid
+        mid = info.mid
+        call = _PendingCall(
+            self._event_loop.create_future(),
+            lambda reason: AsyncioMqttPublishError(
+                f"Message {mid} was not confirmed as published: {reason}"
+            ),
+            resendable=qos > 0,
+            info=info,
         )
-        try:
-            info = super().publish(topic, payload, qos, retain, properties)
-            # Raises if Paho did not accept the message, e.g. when not connected.
-            if info.is_published():
-                return info.mid
-            mid = info.mid
-            call = _PendingCall(
-                self._event_loop.create_future(),
-                lambda reason: AsyncioMqttPublishError(
-                    f"Message {mid} was not confirmed as published: {reason}"
-                ),
-                resendable=qos > 0,
-                info=info,
-            )
-            result: int = await self._wait_for_answer(("publish", mid), call)
-            return result
-        finally:
-            unsubscribe()
+        result: int = await self._wait_for_answer(("publish", mid), call)
+        return result
 
     async def _wait_for_answer(self, key: tuple[str, int], call: _PendingCall) -> Any:
         """Register call, and wait for its answer or for the reason it will not come."""
@@ -475,6 +543,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             if kind is not None and key[0] != kind:
                 continue
             if call.info is not None and call.info.is_published():
+                # Written, but not answered yet: answer it now.
+                call.future.set_result(call.info.mid)
                 continue
             call.future.set_exception(call.error(reason))
 
@@ -497,9 +567,9 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
         Raises AsyncioMqttSubscribeError if the SUBACK will not arrive: when the
         connection was lost, the client disconnected or it stopped reconnecting.
-        Returns (MQTT_ERR_NO_CONN, mid) without waiting if not connected.
+        Returns (MQTT_ERR_NO_CONN, None) without waiting if not connected.
         """
-        self._asyncio_listeners._set_on_subscribe_forwarder()
+        self._check_callback_not_hidden("on_subscribe")
         result: tuple[int, int] = super().subscribe(topic, qos, options, properties)
         if result[0] == paho.MQTT_ERR_NO_CONN:
             return result
@@ -515,21 +585,15 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
         Raises AsyncioMqttUnsubscribeError if the UNSUBACK will not arrive: when
         the connection was lost, the client disconnected or it stopped
-        reconnecting. Returns (MQTT_ERR_NO_CONN, mid) without waiting if not
+        reconnecting. Returns (MQTT_ERR_NO_CONN, None) without waiting if not
         connected.
         """
-        self._asyncio_listeners._set_on_unsubscribe_forwarder()
+        self._check_callback_not_hidden("on_unsubscribe")
         result: tuple[int, int] = super().unsubscribe(topic, properties)
         if result[0] == paho.MQTT_ERR_NO_CONN:
             return result
         await self._wait_for_ack(result[1], AsyncioMqttUnsubscribeError, "UNSUBSCRIBE")
         return result
-
-    def _on_ack(self, mid: int) -> None:
-        # Called from Paho's on_subscribe and on_unsubscribe callbacks. Resolve
-        # the future at once, not in a task: a socket close handled in the same
-        # loop step would otherwise fail it first.
-        self._answer(("ack", mid), None)
 
     async def _wait_for_ack(
         self, mid: int, error: type[RuntimeError], request: str
@@ -646,16 +710,28 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._event_loop.add_writer(sock, client.loop_write)
         except NotImplementedError as ex:
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
-        if self._user_on_socket_register_write:
-            self._user_on_socket_register_write(client, userdata, sock)
+        self._call_user_callback("on_socket_register_write", (client, userdata, sock))
 
     def _on_socket_unregister_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
         with contextlib.suppress(NotImplementedError):  # See remove_reader above.
             self._event_loop.remove_writer(sock)
-        if self._user_on_socket_unregister_write:
-            self._user_on_socket_unregister_write(client, userdata, sock)
+        self._call_user_callback("on_socket_unregister_write", (client, userdata, sock))
+
+    def _call_user_callback(self, name: str, args: tuple[Any, ...]) -> None:
+        # The property returns the client's callback, so a user callback that
+        # calls the one it replaced calls the client's: that call does the
+        # client's work again, which is harmless, but does not call the user's
+        # callback again without end.
+        callback = self._user_callbacks.get(name)
+        if callback is None or name in self._in_user_callback:
+            return
+        self._in_user_callback.add(name)
+        try:
+            callback(*args)
+        finally:
+            self._in_user_callback.discard(name)
 
     async def _close_socket_after_timeout(self, sock: Any) -> Exception | None:
         """Close sock if it is still open after _DISCONNECT_TIMEOUT seconds.
@@ -962,15 +1038,7 @@ class _Listeners:
         is_high_pri: bool = False,
     ) -> Callable[[], None]:
         """Add on_subscribe async listener."""
-        self._set_on_subscribe_forwarder()
         return self._add_async_listener(_EventType.ON_SUBSCRIBE, callback, is_high_pri)
-
-    def _set_on_subscribe_forwarder(self) -> None:
-        def forwarder(*args: Any) -> None:
-            self._client._on_ack(args[2])
-            self._async_forwarder(_EventType.ON_SUBSCRIBE, *args)
-
-        paho.Client.on_subscribe.fset(self._client, forwarder)
 
     def add_on_unsubscribe(
         self,
@@ -986,17 +1054,9 @@ class _Listeners:
         MQTT v3 callbacks get (client, userdata, mid), MQTT v5 callbacks also
         get properties and reason codes.
         """
-        self._set_on_unsubscribe_forwarder()
         return self._add_async_listener(
             _EventType.ON_UNSUBSCRIBE, callback, is_high_pri
         )
-
-    def _set_on_unsubscribe_forwarder(self) -> None:
-        def forwarder(*args: Any) -> None:
-            self._client._on_ack(args[2])
-            self._async_forwarder(_EventType.ON_UNSUBSCRIBE, *args)
-
-        paho.Client.on_unsubscribe.fset(self._client, forwarder)
 
     def add_on_publish(
         self,
@@ -1004,9 +1064,4 @@ class _Listeners:
         is_high_pri: bool = False,
     ) -> Callable[[], None]:
         """Add on_publish async listener."""
-
-        def forwarder(*args: Any) -> None:
-            self._async_forwarder(_EventType.ON_PUBLISH, *args)
-
-        paho.Client.on_publish.fset(self._client, forwarder)
         return self._add_async_listener(_EventType.ON_PUBLISH, callback, is_high_pri)
