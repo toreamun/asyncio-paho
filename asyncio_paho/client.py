@@ -182,6 +182,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # Write callbacks set by the user. See the on_socket_* properties.
         self._user_on_socket_register_write: SocketCallback | None = None
         self._user_on_socket_unregister_write: SocketCallback | None = None
+        # A read of data held by the SSL layer is scheduled.
+        self._read_scheduled = False
 
     # typing_extensions.Self needs typing-extensions>=4, which paho-mqtt-stubs
     # does not allow (it requires typing-extensions<4).
@@ -593,13 +595,35 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     def _on_socket_opened(self, sock: socket.socket | Any) -> None:
         try:
-            self._event_loop.add_reader(sock, self.loop_read)
+            self._event_loop.add_reader(sock, self._on_socket_readable)
         except NotImplementedError as ex:
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
         # When transport="websockets", sock is WebsocketWrapper which has no setsockopt:
         if isinstance(sock, socket.socket):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
         self._ensure_loop_misc_started()
+
+    def _on_socket_readable(self) -> None:
+        sock = self._sock  # type: ignore[attr-defined]
+        self.loop_read()
+        # With TLS, the SSL object may have read more packets from the socket
+        # than loop_read() handled, and the socket is then not readable again.
+        # Paho's own loop() checks pending() for the same reason. Read them in
+        # a later step, so that a stream of messages does not hold the loop.
+        pending = getattr(sock, "pending", None)
+        if (
+            pending is not None
+            and sock is self._sock  # type: ignore[attr-defined]
+            and not self._read_scheduled
+            and pending() > 0
+        ):
+            self._read_scheduled = True
+            self._event_loop.call_soon(self._read_pending)
+
+    def _read_pending(self) -> None:
+        self._read_scheduled = False
+        if self._sock is not None:  # type: ignore[attr-defined]
+            self._on_socket_readable()
 
     def _on_socket_closing(self, sock: socket.socket | Any) -> None:
         # A loop without add_reader() has nothing registered to remove, and

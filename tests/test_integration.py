@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import queue
+import shutil
 import socket
+import ssl
+import subprocess
 import threading
 import uuid
 from collections.abc import Callable, Coroutine
@@ -1193,3 +1197,140 @@ async def test_reconnect_after_cancelled_connect_async_opens_one_connection():
         await _wait_until(client.is_connected)
         await asyncio.sleep(0.5)  # The network loop task has run.
     assert len(opened) == 1
+
+
+def _mqtt_packet(first_byte: int, body: bytes) -> bytes:
+    length = bytearray()
+    remaining = len(body)
+    while True:
+        byte, remaining = remaining % 128, remaining // 128
+        length.append(byte | (0x80 if remaining else 0))
+        if not remaining:
+            return bytes([first_byte]) + bytes(length) + body
+
+
+def _start_tls_broker(certfile: str, keyfile: str, flood: int = 0) -> int:
+    """Start a minimal MQTT broker with TLS in a thread, and return its port.
+
+    It answers two SUBSCRIBE with one write: SUBACK, three PUBLISH, SUBACK.
+    With flood, it answers the first SUBSCRIBE with SUBACK and flood PUBLISH.
+    Paho opens the connection with blocking calls, so it runs in its own loop.
+    """
+    ports: queue.Queue[int] = queue.Queue()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        mids: list[bytes] = []
+        while True:
+            header = await reader.read(1)
+            if not header:
+                break
+            length, multiplier = 0, 1
+            while True:
+                byte = (await reader.readexactly(1))[0]
+                length += (byte & 127) * multiplier
+                multiplier *= 128
+                if not byte & 128:
+                    break
+            body = await reader.readexactly(length)
+            if header[0] == 0x10:  # CONNECT
+                writer.write(b"\x20\x02\x00\x00")
+            elif header[0] == 0x82:  # SUBSCRIBE
+                mids.append(body[:2])
+                if flood:
+                    writer.write(
+                        _mqtt_packet(0x90, mids[0] + b"\x00")
+                        + _mqtt_packet(0x30, b"\x00\x01tx") * flood
+                    )
+                elif len(mids) == 2:
+                    writer.write(
+                        _mqtt_packet(0x90, mids[0] + b"\x00")
+                        + b"".join(
+                            _mqtt_packet(0x30, b"\x00\x01t" + bytes([i]))
+                            for i in range(3)
+                        )
+                        + _mqtt_packet(0x90, mids[1] + b"\x00")
+                    )
+            elif header[0] == 0xE0:  # DISCONNECT
+                break
+            await writer.drain()
+        writer.close()
+
+    def run() -> None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile, keyfile)
+        loop = asyncio.new_event_loop()
+        server = loop.run_until_complete(
+            asyncio.start_server(handle, "127.0.0.1", 0, ssl=context)
+        )
+        ports.put(server.sockets[0].getsockname()[1])
+        loop.run_forever()
+
+    threading.Thread(target=run, daemon=True).start()
+    return ports.get(timeout=5)
+
+
+@pytest.fixture
+def tls_broker(tmp_path: Any) -> Callable[..., int]:
+    """Start minimal TLS brokers, with a self-signed certificate made by openssl."""
+    if shutil.which("openssl") is None:
+        pytest.skip("needs openssl")
+    certfile, keyfile = str(tmp_path / "cert.pem"), str(tmp_path / "key.pem")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1"]
+        + ["-subj", "/CN=localhost", "-keyout", keyfile, "-out", certfile],
+        check=True,
+        capture_output=True,
+    )
+    return lambda flood=0: _start_tls_broker(certfile, keyfile, flood)
+
+
+def _tls_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+async def test_tls_stream_does_not_starve_event_loop(tls_broker: Callable[..., int]):
+    """A stream of messages over TLS lets the event loop run other tasks."""
+    port = tls_broker(flood=50000)
+    received = 0
+
+    def on_message(c: Any, u: Any, msg: Any) -> None:
+        nonlocal received
+        received += 1
+
+    loop = asyncio.get_running_loop()
+    async with AsyncioPahoClient() as client:
+        client.tls_set_context(_tls_context())
+        client.on_message = on_message
+        await client.asyncio_connect("127.0.0.1", port, keepalive=60)
+        client.subscribe("a")
+        largest_gap = 0.0
+        last = loop.time()
+        while received < 50000 and loop.time() - last < 5:
+            await asyncio.sleep(0.005)
+            largest_gap = max(largest_gap, loop.time() - last)
+            last = loop.time()
+    assert received == 50000
+    assert largest_gap < 0.5
+
+
+async def test_tls_data_buffered_by_ssl_is_read(tls_broker: Callable[..., int]):
+    """Packets that the SSL layer has read from the socket are handled at once.
+
+    The socket is not readable again for data that the SSL object holds, so
+    the client must read it without waiting for the event loop.
+    """
+    port = tls_broker()
+    context = _tls_context()
+    received: list[str] = []
+    async with AsyncioPahoClient() as client:
+        client.tls_set_context(context)
+        client.on_message = lambda c, u, msg: received.append(msg.topic)
+        # The keepalive would bring more data, and so hide the problem.
+        await client.asyncio_connect("127.0.0.1", port, keepalive=60)
+        first = asyncio.create_task(client.asyncio_subscribe("a"))
+        second = asyncio.create_task(client.asyncio_subscribe("b"))
+        await asyncio.wait_for(asyncio.gather(first, second), 3)
+    assert len(received) == 3
