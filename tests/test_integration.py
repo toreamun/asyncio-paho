@@ -1269,6 +1269,32 @@ async def test_user_reconnect_without_reconnect_on_failure_keeps_client_running(
 
 @pytest.mark.asyncio
 @pytest.mark.broker
+async def test_exit_raises_the_body_exception_before_on_disconnect_exception(
+    monkeypatch,
+):
+    """An exception from on_disconnect at the exit timeout does not hide the body's."""
+    monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+
+    def on_disconnect(c: paho.Client, u: Any, rc: int) -> None:
+        raise KeyError("from on_disconnect")
+
+    try:
+        with pytest.raises(ValueError, match="from the body"):
+            async with AsyncioPahoClient() as client:
+                client.on_disconnect = on_disconnect
+                await client.asyncio_connect("127.0.0.1", proxy.port)
+                proxy.stop_reading_from_client = True
+                for _ in range(200):
+                    client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
+                raise ValueError("from the body")
+    finally:
+        await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
 async def test_disconnect_fails_asyncio_connect_at_once():
     """disconnect() fails a waiting asyncio_connect without waiting for the socket."""
     proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
@@ -1478,6 +1504,35 @@ async def test_subclass_that_hides_an_ack_callback_gets_a_clear_error():
 
 @pytest.mark.asyncio
 @pytest.mark.broker
+async def test_exit_finishes_when_disconnect_raises():
+    """An exception from a user callback in disconnect() does not stop exit.
+
+    The network loop task is stopped, and the body's exception is raised.
+    """
+    tasks: list[Any] = []
+
+    def on_register_write(c: Any, u: Any, sock: Any) -> None:
+        if client._is_disconnecting:
+            raise OSError("from on_socket_register_write")
+
+    with pytest.raises(ValueError, match="from the body"):
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            tasks.append(client._loop_misc_task)
+            client.on_socket_register_write = on_register_write
+            raise ValueError("from the body")
+    assert tasks[0].done()
+    assert client._loop_misc_task is None
+
+    with pytest.raises(OSError, match="from on_socket_register_write"):
+        async with AsyncioPahoClient() as client:
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            client.on_socket_register_write = on_register_write
+    assert client._loop_misc_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
 async def test_write_callback_called_again_by_paho_registers_the_writer():
     """Paho may call on_socket_register_write while the user's callback runs.
 
@@ -1504,3 +1559,166 @@ async def test_write_callback_called_again_by_paho_registers_the_writer():
         client.on_socket_register_write = None
         client.on_socket_unregister_write = None
         await _wait_until(lambda: not client._out_messages, timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_callback_exception_does_not_spin_and_client_recovers():
+    """An exception from a callback that Paho calls while reading is raised once.
+
+    Paho does not forget the packet whose callback raised, and would handle it
+    again on each read. The client closes the connection and reconnects,
+    without calling on_disconnect.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+    calls = 0
+    connects = 0
+    disconnects: list[int] = []
+
+    def on_message(c: Any, u: Any, msg: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise ValueError("from on_message")
+
+    async def on_connect_async(*args: Any) -> None:
+        nonlocal connects
+        connects += 1
+
+    try:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(0, 1)
+            client.on_message = on_message
+            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            client.asyncio_listeners.add_on_connect(on_connect_async)
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            await client.asyncio_subscribe(topic)
+            client.publish(topic, b"x")
+            await _wait_until(lambda: connects == 2, timeout=10)
+            await asyncio.wait_for(client.asyncio_publish(topic, b"y", qos=1), 5)
+    finally:
+        loop.set_exception_handler(None)
+    assert disconnects == [paho.MQTT_ERR_SUCCESS]  # From exit.
+    assert calls in (1, 2)  # The second message, if it came after the reconnect.
+    assert 1 <= len(loop_errors) <= 2
+    assert isinstance(loop_errors[0].get("exception"), ValueError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_on_disconnect_that_raises_is_called_once():
+    """on_disconnect raising when DISCONNECT is written is called once, as in Paho."""
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+    calls: list[int] = []
+
+    def on_disconnect(c: Any, u: Any, rc: int) -> None:
+        calls.append(rc)
+        raise ValueError("from on_disconnect")
+
+    try:
+        async with AsyncioPahoClient() as client:
+            client.on_disconnect = on_disconnect
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            client.disconnect()
+            await _wait_until(lambda: client._sock is None, timeout=5)
+            client.on_disconnect = None
+    finally:
+        loop.set_exception_handler(None)
+    assert calls == [0]
+    assert len(loop_errors) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_callback_that_disconnects_and_raises_calls_on_disconnect():
+    """A callback that calls disconnect() and then raises stops the client.
+
+    The client closes the socket, and on_disconnect gets 0 as for a
+    connection lost while disconnecting.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _, context: None)
+    disconnects: list[int] = []
+
+    def on_message(c: Any, u: Any, msg: Any) -> None:
+        c.disconnect()
+        raise ValueError("from on_message")
+
+    try:
+        async with AsyncioPahoClient() as client:
+            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            client.on_message = on_message
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            await client.asyncio_subscribe(topic)
+            client.publish(topic, b"x")
+            await _wait_until(lambda: client.socket() is None, timeout=5)
+            assert client._loop_misc_task is None
+    finally:
+        loop.set_exception_handler(None)
+    assert disconnects == [paho.MQTT_ERR_SUCCESS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exception_while_writing_ends_the_connection():
+    """An exception from on_publish for a QoS 0 message, raised while Paho
+    writes, ends the connection, and the client reconnects."""
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+    disconnects: list[int] = []
+
+    def on_publish(c: Any, u: Any, mid: int) -> None:
+        raise ValueError("from on_publish")
+
+    try:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(0, 1)
+            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            client.on_publish = on_publish
+            # Answered when written, before the user's on_publish raised.
+            await asyncio.wait_for(client.asyncio_publish(topic, b"x"), 5)
+            client.on_publish = None
+            await _wait_until(lambda: client.is_connected() and client._sock, 10)
+            await asyncio.wait_for(client.asyncio_publish(topic, b"y", qos=1), 5)
+    finally:
+        loop.set_exception_handler(None)
+    assert disconnects == [paho.MQTT_ERR_SUCCESS]  # From exit.
+    assert isinstance(loop_errors[0].get("exception"), ValueError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_callback_that_raises_while_disconnecting_calls_on_disconnect():
+    """on_disconnect is called once when a callback raises after disconnect().
+
+    The client closes the socket before DISCONNECT is written, and does not
+    connect again: as Paho does for a connection lost while disconnecting,
+    on_disconnect gets 0.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _, context: None)
+    disconnects: list[int] = []
+
+    def on_publish(c: Any, u: Any, mid: int) -> None:
+        raise ValueError("from on_publish")
+
+    try:
+        async with AsyncioPahoClient() as client:
+            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            client.on_publish = on_publish
+            client.publish(topic, b"x", qos=0)
+            client.disconnect()
+            await _wait_until(lambda: client.socket() is None, timeout=5)
+    finally:
+        loop.set_exception_handler(None)
+    assert disconnects == [paho.MQTT_ERR_SUCCESS]

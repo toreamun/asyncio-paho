@@ -184,6 +184,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         # _call_user_callback.
         self._user_callbacks: dict[str, Callable[..., None] | None] = {}
         self._in_user_callback: set[str] = set()
+        # How many times Paho has called on_disconnect. See _run_network_call.
+        self._disconnects_reported = 0
         # A read of data held by the SSL layer is scheduled.
         self._read_scheduled = False
 
@@ -202,26 +204,34 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         for events received before the disconnect.
         """
         loop_misc_task = self._loop_misc_task
-        self.disconnect()
-        on_disconnect_ex = None
+        error: Exception | None = None
+        try:
+            self.disconnect()
+        except Exception as ex:  # noqa: BLE001 - raised after the cleanup
+            # From a user callback. disconnect() still did its own work.
+            self._log(paho.MQTT_LOG_ERR, "Caught exception in disconnect: %r", ex)
+            error = ex
         if self._disconnect_task is not None:
             # Shielded, so that the socket is closed also if exit is cancelled.
             on_disconnect_ex = await asyncio.shield(self._disconnect_task)
+            error = error or on_disconnect_ex
         if loop_misc_task:
             # The task logs its own exception, see _on_loop_misc_done.
             await asyncio.gather(loop_misc_task, return_exceptions=True)
         await self._asyncio_listeners._wait_for_tasks()
-        if on_disconnect_ex is not None:
-            raise on_disconnect_ex
+        # Not if the body raised: its exception matters more, and this one is
+        # logged.
+        if error is not None and not (args and args[0] is not None):
+            raise error
 
     # The client registers its socket with the event loop when Paho opens and
     # closes it, in reconnect() and _sock_close() below, not in on_socket_open
     # and on_socket_close: Paho calls those while it holds a lock that is not
     # reentrant, so reconnect() called from a Paho callback would deadlock.
     # Paho reads on_socket_register_write, on_socket_unregister_write,
-    # on_publish, on_subscribe and on_unsubscribe through these properties,
-    # which always return the client's callbacks. A callback set by the user
-    # is called by the client's, after its own work.
+    # on_publish, on_subscribe, on_unsubscribe and on_disconnect through these
+    # properties, which always return the client's callbacks. A callback set
+    # by the user is called by the client's, after its own work.
 
     @property
     def on_socket_register_write(self) -> SocketCallback:
@@ -267,6 +277,19 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     @on_unsubscribe.setter
     def on_unsubscribe(self, func: Callable[..., None] | None) -> None:
         self._user_callbacks["on_unsubscribe"] = func
+
+    @property
+    def on_disconnect(self) -> Callable[..., None]:
+        """Callback called when the connection has ended."""
+        return self._on_disconnect_asyncio
+
+    @on_disconnect.setter
+    def on_disconnect(self, func: Callable[..., None] | None) -> None:
+        self._user_callbacks["on_disconnect"] = func
+
+    def _on_disconnect_asyncio(self, *args: Any) -> None:
+        self._disconnects_reported += 1  # Also if the user's callback raises.
+        self._call_user_callback("on_disconnect", args)
 
     def _on_publish_asyncio(self, client: paho.Client, userdata: Any, mid: int) -> None:
         # Paho calls on_publish when it reads the PUBACK or PUBCOMP of a QoS 1
@@ -396,7 +419,14 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         reason = "the client disconnected"
         self._is_disconnecting = True
         self._stopped_reason = reason
-        result: int = super().disconnect(reasoncode, properties)
+        try:
+            result: int = super().disconnect(reasoncode, properties)
+        finally:
+            # Also if a user callback raised in Paho.
+            self._stop_after_disconnect(reason)
+        return result
+
+    def _stop_after_disconnect(self, reason: str) -> None:
         # The client stops connecting.
         self._fail_pending(reason, kind="connect")
         sock = self._sock  # type: ignore[attr-defined]
@@ -414,7 +444,6 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         if self._loop_misc_task:
             self._loop_misc_task.cancel()
             self._loop_misc_task = None
-        return result
 
     async def asyncio_connect(
         self,
@@ -669,7 +698,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     def _on_socket_readable(self) -> None:
         sock = self._sock  # type: ignore[attr-defined]
-        self.loop_read()
+        self._run_network_call(self.loop_read)
         # With TLS, the SSL object may have read more packets from the socket
         # than loop_read() handled, and the socket is then not readable again.
         # Paho's own loop() checks pending() for the same reason. Read them in
@@ -689,6 +718,34 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         if self._sock is not None:  # type: ignore[attr-defined]
             self._on_socket_readable()
 
+    def _on_socket_writable(self) -> None:
+        self._run_network_call(self.loop_write)
+
+    def _run_network_call(self, call: Callable[[], Any]) -> None:
+        reported = self._disconnects_reported
+        try:
+            call()
+        except Exception:
+            # Raised by a callback that Paho called. Paho does not forget the
+            # packet it handled, and would handle it again on each read. Close
+            # the socket, so that the client connects again and Paho starts
+            # afresh. The event loop reports the exception. Unlike a connection
+            # that Paho finds lost, on_disconnect is not called, except when
+            # the client disconnects: it then ends without a reconnect.
+            if self._sock is not None:  # type: ignore[attr-defined]
+                self._sock_close()
+                if self._is_disconnecting and self._disconnects_reported == reported:
+                    try:
+                        # As Paho reports a connection lost while disconnecting.
+                        self._do_on_disconnect(paho.MQTT_ERR_SUCCESS)  # type: ignore[attr-defined]
+                    except Exception as ex:  # noqa: BLE001 - the first one is raised
+                        self._log(
+                            paho.MQTT_LOG_ERR,
+                            "Caught exception in on_disconnect: %r",
+                            ex,
+                        )
+            raise
+
     def _on_socket_closing(self, sock: socket.socket | Any) -> None:
         # A loop without add_reader() has nothing registered to remove, and
         # usually no remove_reader() either.
@@ -707,7 +764,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self, client: paho.Client, userdata: Any, sock: socket.socket
     ) -> None:
         try:
-            self._event_loop.add_writer(sock, client.loop_write)
+            self._event_loop.add_writer(sock, self._on_socket_writable)
         except NotImplementedError as ex:
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
         self._call_user_callback("on_socket_register_write", (client, userdata, sock))
@@ -752,16 +809,23 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                     "Timeout sending DISCONNECT after %s seconds, closing the socket",
                     self._DISCONNECT_TIMEOUT,
                 )
+                error: Exception | None = None
                 try:
                     self._sock_close()
+                except Exception as ex:  # noqa: BLE001 - raised by exit
+                    self._log(
+                        paho.MQTT_LOG_ERR, "Caught exception closing socket: %r", ex
+                    )
+                    error = ex
+                try:
                     # Paho reports a connection lost while disconnecting with 0.
                     self._do_on_disconnect(paho.MQTT_ERR_SUCCESS)  # type: ignore[attr-defined]
                 except Exception as ex:  # noqa: BLE001 - raised by exit
                     self._log(
                         paho.MQTT_LOG_ERR, "Caught exception in on_disconnect: %r", ex
                     )
-                    return ex
-                return None
+                    error = error or ex
+                return error
             await asyncio.sleep(0.01)
         return None
 
