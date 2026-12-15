@@ -1087,3 +1087,109 @@ async def test_failed_blocking_connect_does_not_retry_in_background():
         with pytest.raises(OSError):
             client.connect("127.0.0.1", port)
         assert client._loop_misc_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_asyncio_connect_again_on_connected_client_reconnects():
+    """asyncio_connect on a connected client connects again, as connect_async."""
+    opened: list[Any] = []
+    async with AsyncioPahoClient() as client:
+        client.on_socket_open = lambda c, u, sock: opened.append(sock)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        result = await asyncio.wait_for(client.asyncio_connect(MQTT_HOST, MQTT_PORT), 5)
+        assert result == paho.MQTT_ERR_SUCCESS
+        await asyncio.wait_for(client.asyncio_publish("asyncio-paho/test", b"x", 1), 5)
+    assert len(opened) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_connect_with_invalid_arguments_keeps_connection():
+    """connect() that rejects its arguments leaves a connected client as it was."""
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        with pytest.raises(ValueError):
+            client.connect("", MQTT_PORT)
+        with pytest.raises(ValueError):
+            client.connect(MQTT_HOST, -1)
+        await asyncio.wait_for(client.asyncio_publish("asyncio-paho/test", b"x", 1), 5)
+        assert client._loop_misc_task is not None
+        assert not client._loop_misc_task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_user_reconnect_without_reconnect_on_failure_keeps_client_running():
+    """With reconnect_on_failure=False, a reconnect() by the user keeps working.
+
+    The network loop task must not end, and stop the client, after the user
+    reconnected.
+    """
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient(reconnect_on_failure=False) as client:
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            loop_misc = client.loop_misc
+            saw_no_connection = False
+
+            def recording_loop_misc() -> int:
+                nonlocal saw_no_connection
+                result: int = loop_misc()
+                saw_no_connection |= result != paho.MQTT_ERR_SUCCESS
+                return result
+
+            client.loop_misc = recording_loop_misc  # type: ignore[method-assign]
+            proxy.drop()
+            # The task has seen the lost connection, and waits a second before
+            # it checks again.
+            await _wait_until(lambda: saw_no_connection)
+            client.reconnect()
+            await asyncio.sleep(1.5)  # The network loop task has run.
+            await asyncio.wait_for(
+                client.asyncio_publish("asyncio-paho/test", b"x", qos=1), 5
+            )
+            assert client._loop_misc_task is not None
+            assert not client._loop_misc_task.done()
+    finally:
+        await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_disconnect_fails_asyncio_connect_at_once():
+    """disconnect() fails a waiting asyncio_connect without waiting for the socket."""
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            proxy.discard_from_target = True  # No CONNACK.
+            proxy.stop_reading_from_client = True  # The socket closes slowly.
+            connect = asyncio.create_task(
+                client.asyncio_connect("127.0.0.1", proxy.port)
+            )
+            await _wait_until(lambda: client.socket() is not None)
+            # Fill the socket buffers, so that DISCONNECT is not sent at once.
+            for _ in range(200):
+                client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
+            client.disconnect()
+            with pytest.raises(AsyncioMqttConnectError, match="disconnected"):
+                await asyncio.wait_for(connect, 0.5)
+    finally:
+        await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_reconnect_after_cancelled_connect_async_opens_one_connection():
+    """reconnect() after connect_async() and disconnect() opens one connection."""
+    opened: list[Any] = []
+    async with AsyncioPahoClient() as client:
+        client.on_socket_open = lambda c, u, sock: opened.append(sock)
+        client.connect_async(MQTT_HOST, MQTT_PORT)
+        client.disconnect()
+        client.reconnect()
+        await _wait_until(client.is_connected)
+        await asyncio.sleep(0.5)  # The network loop task has run.
+    assert len(opened) == 1

@@ -44,6 +44,8 @@ client.connect_async("mqtt.eclipseprojects.io")
 client.Disconnect()
 ```
 
+As in Paho, calling `reconnect()` from a Paho callback such as `on_disconnect` works, except when `on_socket_open` or `on_socket_close` is set: Paho then deadlocks, which with this client stops the whole event loop.
+
 ### Asynchronous Context Manager
 
 The client is an Asynchronous Context Manager and can be used with the Python with statement to atomatically disconnect and clean up.
@@ -78,7 +80,7 @@ The client has some additional async features (functions prefixed with `asyncio_
 
 ### asyncio_connect
 
-The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#connect) is blocking. Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) is not blocking, but returns before the connect is complete. Use `asyncio_connect()` to wait for connect to complete without blocking. This function also throws exception on connect failure: `AsyncioMqttConnectError` (or its subclass `AsyncioMqttAuthError`) when the broker refuses the connection, and also when the connection is not established because the client disconnects, or the connection is lost and the client does not reconnect. Please note that `asyncio_connect()` cannot be used together with `on_connect` /`on_connect_fail` (use `asyncio_add_on_connect_listener` and `asyncio_add_on_connect_fail_listener` instead of `on_connect` and `on_connect_fail`).
+The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#connect) is blocking. Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) is not blocking, but returns before the connect is complete. Use `asyncio_connect()` to wait for connect to complete without blocking. This function also throws exception on connect failure: `AsyncioMqttConnectError` (or its subclass `AsyncioMqttAuthError`) when the broker refuses the connection, and also when the connection is not established because the client disconnects, or the connection is lost and the client does not reconnect. As with Paho, an `OSError` such as `ConnectionRefusedError` is raised when the connection cannot be opened. Note that Paho opens the TCP connection, and does the TLS handshake, with blocking calls: the event loop waits while they run, for up to the keepalive interval with TLS. Please note that `asyncio_connect()` cannot be used together with `on_connect` /`on_connect_fail` (use `asyncio_add_on_connect_listener` and `asyncio_add_on_connect_fail_listener` instead of `on_connect` and `on_connect_fail`).
 
 ```python
 async with AsyncioPahoClient() as client:

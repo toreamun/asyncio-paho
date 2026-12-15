@@ -155,7 +155,7 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         self._is_disconnecting = False
         self._is_connect_async = False
         self._is_blocking_connect = False
-        self._connect_ex: Exception | None = None
+        self._reconnect_attempted = False
         self._loop_misc_task: asyncio.Task[None] | None = None
         # Why the client will not deliver anything until it connects again:
         # set when it disconnects or stops reconnecting.
@@ -257,13 +257,18 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         This is a non-blocking connect call that can be used to provide very quick start.
         """
         self._check_event_loop_supported()
-        self._start_delivering()
-        # Paho's connect() connects itself, after it calls connect_async().
-        self._is_connect_async = not self._is_blocking_connect
-        self._ensure_loop_misc_started()  # loop must be started for connect to proceed
+        # Paho checks the arguments first: change nothing if they are wrong.
         super().connect_async(
             host, port, keepalive, bind_address, bind_port, clean_start, properties
         )
+        self._start_delivering()
+        # Paho's connect() connects itself, after it calls connect_async().
+        self._is_connect_async = not self._is_blocking_connect
+        if self._is_connect_async and self._loop_misc_task is not None:
+            # A running task does not connect again: start one that does.
+            self._loop_misc_task.cancel()
+            self._loop_misc_task = None
+        self._ensure_loop_misc_started()  # loop must be started for connect to proceed
 
     def connect(
         self,
@@ -280,11 +285,14 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         Prefer connect_async() or asyncio_connect(). See Paho Client.
         """
         self._is_blocking_connect = True
+        self._reconnect_attempted = False
         try:
             result: int = super().connect(
                 host, port, keepalive, bind_address, bind_port, clean_start, properties
             )
         except BaseException:
+            if not self._reconnect_attempted:
+                raise  # Paho rejected the arguments and changed nothing.
             # As with Paho, a failed connect() does not connect in the background,
             # so calls still waiting for a reconnect fail.
             if self._loop_misc_task is not None:
@@ -561,6 +569,9 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     def reconnect(self) -> int:
         """Reconnect the client after a disconnect. See Paho Client."""
+        self._reconnect_attempted = True
+        # This is the connect that connect_async() asked the task for.
+        self._is_connect_async = False
         self._start_delivering()
         try:
             result: int = super().reconnect()
@@ -700,13 +711,11 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     async def _loop_misc(self) -> None:
         try:
-            self._connect_ex = None
             self._is_disconnecting = False
             if self._is_connect_async:
                 try:
                     self.reconnect()
                 except Exception as ex:
-                    self._connect_ex = ex
                     for key, call in list(self._pending_calls.items()):
                         if key[0] == "connect" and not call.future.done():
                             call.future.set_exception(ex)
@@ -721,13 +730,14 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                         on_connect_fail(self, self._userdata)
                     raise
 
-                self._is_connect_async = False
-
             while True:
                 return_code = paho.MQTT_ERR_SUCCESS
                 while return_code == paho.MQTT_ERR_SUCCESS:
                     return_code = self.loop_misc()
                     await asyncio.sleep(1)
+
+                if self._sock is not None and not self._is_disconnecting:  # type: ignore[attr-defined]
+                    continue  # The user reconnected while the task waited.
 
                 if self._is_disconnecting or not self._reconnect_on_failure:
                     self._log(paho.MQTT_LOG_DEBUG, "Disconnecting. Exit misc loop.")
@@ -739,7 +749,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
                     self._log(paho.MQTT_LOG_DEBUG, "Disconnecting. Exit misc loop.")
                     return
 
-                self._reconnect()
+                if self._sock is None:  # type: ignore[attr-defined]
+                    self._reconnect()
         except asyncio.CancelledError:
             self._log(paho.MQTT_LOG_DEBUG, "Loop misc cancelled.")
             return
