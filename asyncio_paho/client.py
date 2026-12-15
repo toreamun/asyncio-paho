@@ -176,14 +176,18 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self, self._on_socket_unregister_write_asyncio
         )
         # The asyncio_* calls that wait for an answer from the broker, by
-        # ("publish", mid), ("ack", mid) for SUBSCRIBE and UNSUBSCRIBE, and
-        # ("connect", number).
+        # ("publish", mid) for QoS 1 and 2, ("publish qos 0", mid), ("ack", mid)
+        # for SUBSCRIBE and UNSUBSCRIBE, and ("connect", number).
         self._pending_calls: dict[tuple[str, int], _PendingCall] = {}
         self._connect_numbers = itertools.count()
         # Callbacks set by the user, by name. See the properties below and
         # _call_user_callback.
         self._user_callbacks: dict[str, Callable[..., None] | None] = {}
         self._in_user_callback: set[str] = set()
+        # QoS 0 messages that asyncio_publish() waits for, by mid.
+        self._unwritten_qos0: dict[int, paho.MQTTMessageInfo] = {}
+        # Paho writes, and calls on_publish for QoS 0 messages written.
+        self._writing = False
         # How many times Paho has called on_disconnect. See _run_network_call.
         self._disconnects_reported = 0
         # A read of data held by the SSL layer is scheduled.
@@ -293,10 +297,16 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
 
     def _on_publish_asyncio(self, client: paho.Client, userdata: Any, mid: int) -> None:
         # Paho calls on_publish when it reads the PUBACK or PUBCOMP of a QoS 1
-        # or 2 message, and when it has written a QoS 0 message. Answer at
-        # once, not in a task: a socket close handled in the same loop step
-        # would otherwise fail the call first.
-        self._answer(("publish", mid), mid)
+        # or 2 message, and when it has written a QoS 0 message. Calls for QoS
+        # 0 messages are answered in _answer_written_qos0(). Answer at once,
+        # not in a task: a socket close handled in the same loop step would
+        # otherwise fail the call first.
+        # Paho may give a QoS 0 message the mid of a QoS 1 or 2 message in
+        # flight, so on_publish while the client writes is not their ack.
+        # Writes that the user, or Paho after a CONNACK, starts with
+        # loop_write() are not told apart.
+        if not self._writing:
+            self._answer(("publish", mid), mid)
         self._call_user_callback("on_publish", (client, userdata, mid))
         self._asyncio_listeners._async_forwarder(
             _EventType.ON_PUBLISH, client, userdata, mid
@@ -531,6 +541,10 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
         if info.is_published():
             return info.mid
         mid = info.mid
+        if qos == 0:
+            # Answered in _answer_written_qos0(). QoS 1 and 2 in on_publish.
+            self._unwritten_qos0.pop(mid, None)  # Last, if the mid is reused.
+            self._unwritten_qos0[mid] = info
         call = _PendingCall(
             self._event_loop.create_future(),
             lambda reason: AsyncioMqttPublishError(
@@ -539,11 +553,19 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             resendable=qos > 0,
             info=info,
         )
-        result: int = await self._wait_for_answer(("publish", mid), call)
+        # Paho does not keep QoS 0 messages, and may give one the mid of a QoS
+        # 1 or 2 message in flight: they wait under different keys.
+        key = ("publish", mid) if qos > 0 else ("publish qos 0", mid)
+        result: int = await self._wait_for_answer(key, call)
         return result
 
     async def _wait_for_answer(self, key: tuple[str, int], call: _PendingCall) -> Any:
         """Register call, and wait for its answer or for the reason it will not come."""
+        earlier = self._pending_calls.get(key)
+        if earlier is not None and not earlier.future.done():
+            # Paho reused the mid while the earlier call waits: more than
+            # 65535 QoS 0 messages wait to be written.
+            earlier.future.set_exception(earlier.error("its message id was reused"))
         self._pending_calls[key] = call
         try:
             return await call.future
@@ -719,7 +741,26 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._on_socket_readable()
 
     def _on_socket_writable(self) -> None:
-        self._run_network_call(self.loop_write)
+        self._writing = True
+        try:
+            self._run_network_call(self.loop_write)
+        finally:
+            self._writing = False
+        self._answer_written_qos0()
+
+    def _answer_written_qos0(self) -> None:
+        # Paho marks a QoS 0 message as published when it has written it, and
+        # writes them in the order they were published: stop at the first one
+        # that waits and is not written.
+        done = []
+        for mid, info in self._unwritten_qos0.items():
+            waiting = ("publish qos 0", mid) in self._pending_calls
+            if waiting and not info.is_published():
+                break
+            done.append(mid)
+        for mid in done:
+            del self._unwritten_qos0[mid]
+            self._answer(("publish qos 0", mid), mid)
 
     def _run_network_call(self, call: Callable[[], Any]) -> None:
         reported = self._disconnects_reported
@@ -759,6 +800,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
             self._fail_pending(
                 "the connection was lost", keep_resendable=self._reconnect_on_failure
             )
+        # The calls for QoS 0 messages have failed or been answered.
+        self._unwritten_qos0.clear()
 
     def _on_socket_register_write_asyncio(
         self, client: paho.Client, userdata: Any, sock: socket.socket
@@ -774,6 +817,8 @@ class AsyncioPahoClient(paho.Client):  # type: ignore
     ) -> None:
         with contextlib.suppress(NotImplementedError):  # See remove_reader above.
             self._event_loop.remove_writer(sock)
+        # Paho has written all it had, also when the user called loop_write().
+        self._answer_written_qos0()
         self._call_user_callback("on_socket_unregister_write", (client, userdata, sock))
 
     def _call_user_callback(self, name: str, args: tuple[Any, ...]) -> None:

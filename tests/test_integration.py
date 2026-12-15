@@ -1608,6 +1608,36 @@ async def test_callback_exception_does_not_spin_and_client_recovers():
 
 @pytest.mark.asyncio
 @pytest.mark.broker
+async def test_qos0_publish_with_the_mid_of_a_waiting_qos1_publish():
+    """Paho may give a QoS 0 message the mid of a QoS 1 message in flight.
+
+    Both calls must still get their own answer.
+    """
+    topic = f"asyncio-paho/test/{uuid.uuid4()}"
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(0, 1)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.discard_from_target = True  # No PUBACK for the QoS 1 message.
+            qos1 = asyncio.create_task(client.asyncio_publish(topic, b"1", qos=1))
+            await _wait_until(lambda: bool(client._pending_calls))
+            client._last_mid -= 1  # Paho's next mid is the one in flight.
+            assert (
+                await asyncio.wait_for(client.asyncio_publish(topic, b"0", qos=0), 5)
+                == client._last_mid
+            )
+            assert not qos1.done()
+            proxy.discard_from_target = False
+            client._sock_close()  # Paho sends the QoS 1 message again.
+            assert await asyncio.wait_for(qos1, 5) == client._last_mid
+    finally:
+        await proxy.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
 async def test_on_disconnect_that_raises_is_called_once():
     """on_disconnect raising when DISCONNECT is written is called once, as in Paho."""
     loop = asyncio.get_running_loop()
@@ -1683,8 +1713,8 @@ async def test_exception_while_writing_ends_the_connection():
             client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
             client.on_publish = on_publish
-            # Answered when written, before the user's on_publish raised.
-            await asyncio.wait_for(client.asyncio_publish(topic, b"x"), 5)
+            with pytest.raises(AsyncioMqttPublishError):
+                await asyncio.wait_for(client.asyncio_publish(topic, b"x"), 5)
             client.on_publish = None
             await _wait_until(lambda: client.is_connected() and client._sock, 10)
             await asyncio.wait_for(client.asyncio_publish(topic, b"y", qos=1), 5)

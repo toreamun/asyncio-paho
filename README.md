@@ -128,7 +128,7 @@ await client.asyncio_publish("mytopic", "payload", qos=1)
 
 It raises `AsyncioMqttPublishError` (a subclass of `RuntimeError`) when the message will not be published:
 
-- a QoS 0 message that was not sent when the connection was lost
+- a QoS 0 message that was not sent when the connection was lost, or whose `on_publish` raised an exception
 - a QoS 1 or 2 message that was not acknowledged when the client disconnected or stopped reconnecting, also if the client connects again later. The broker may still have received it.
 - any message published after the client disconnected or stopped reconnecting, until it connects again.
 
