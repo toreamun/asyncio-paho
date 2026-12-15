@@ -143,10 +143,13 @@ class _PendingCall:
         info: paho.MQTTMessageInfo | None = None,
     ) -> None:
         self.future = future
+
         # Creates the exception for the reason the answer will not come.
         self.error = error
+
         # Paho tries again after a reconnect: a QoS 1 or 2 message, or CONNECT.
         self.resendable = resendable
+
         # The message of a publish: a QoS 0 message is published when sent.
         self.info = info
 
@@ -185,14 +188,17 @@ class AsyncioPahoClient(paho.Client):
         self._is_blocking_connect = False
         self._reconnect_attempted = False
         self._loop_misc_task: asyncio.Task[None] | None = None
+
         # Why the client will not deliver anything until it connects again:
         # set when it disconnects or stops reconnecting.
         self._stopped_reason: str | None = None
+
         # Closes the socket if disconnect() cannot send DISCONNECT in time.
         self._disconnect_task: asyncio.Task[Exception | None] | None = None
         self._disconnect_sock: Any = None
 
         self._asyncio_listeners = _Listeners(self, self._event_loop, self._log)
+
         # Paho also reads its private callback attribute to decide whether to
         # write directly or wait for on_socket_register_write. Set it through
         # Paho's own setter, as the property is overridden below.
@@ -204,21 +210,27 @@ class AsyncioPahoClient(paho.Client):
             "on_socket_unregister_write",
             self._on_socket_unregister_write_asyncio,
         )
+
         # The asyncio_* calls that wait for an answer from the broker, by
         # ("publish", mid) for QoS 1 and 2, ("publish qos 0", mid), ("ack", mid)
         # for SUBSCRIBE and UNSUBSCRIBE, and ("connect", number).
         self._pending_calls: dict[tuple[str, int], _PendingCall] = {}
         self._connect_numbers = itertools.count()
+
         # Callbacks set by the user, by name. See the properties below and
         # _call_user_callback.
         self._user_callbacks: dict[str, Callable[..., None] | None] = {}
         self._in_user_callback: set[str] = set()
+
         # QoS 0 messages that asyncio_publish() waits for, by mid.
         self._unwritten_qos0: dict[int, paho.MQTTMessageInfo] = {}
+
         # Paho writes, and calls on_publish for QoS 0 messages written.
         self._writing = False
+
         # How many times Paho has called on_disconnect. See _run_network_call.
         self._disconnects_reported = 0
+
         # A read of data held by the SSL layer is scheduled.
         self._read_scheduled = False
 
@@ -252,15 +264,12 @@ class AsyncioPahoClient(paho.Client):
             # The task logs its own exception, see _on_loop_misc_done.
             await asyncio.gather(loop_misc_task, return_exceptions=True)
         await self._asyncio_listeners._wait_for_tasks()
+
         # Not if the body raised: its exception matters more, and this one is
         # logged.
         if error is not None and not (args and args[0] is not None):
             raise error
 
-    # The client registers its socket with the event loop when Paho opens and
-    # closes it, in reconnect() and _sock_close() below, not in on_socket_open
-    # and on_socket_close: Paho calls those while it holds a lock that is not
-    # reentrant, so reconnect() called from a Paho callback would deadlock.
     # Paho reads on_socket_register_write, on_socket_unregister_write,
     # on_publish, on_subscribe, on_unsubscribe and on_disconnect through these
     # properties, which always return the client's callbacks. A callback set
@@ -327,9 +336,11 @@ class AsyncioPahoClient(paho.Client):
     def _on_publish_asyncio(self, client: paho.Client, userdata: Any, mid: int) -> None:
         # Paho calls on_publish when it reads the PUBACK or PUBCOMP of a QoS 1
         # or 2 message, and when it has written a QoS 0 message. Calls for QoS
-        # 0 messages are answered in _answer_written_qos0(). Answer at once,
-        # not in a task: a socket close handled in the same loop step would
-        # otherwise fail the call first.
+        # 0 messages are answered in _answer_written_qos0().
+        #
+        # Answer at once, not in a task: a socket close handled in the same
+        # loop step would otherwise fail the call first.
+        #
         # Paho may give a QoS 0 message the mid of a QoS 1 or 2 message in
         # flight, so on_publish while the client writes is not their ack.
         # Writes that the user, or Paho after a CONNACK, starts with
@@ -394,14 +405,17 @@ class AsyncioPahoClient(paho.Client):
         """
         Connect to a remote broker asynchronously.
 
-        This is a non-blocking connect call that can be used to provide very quick start.
+        This is a non-blocking connect call that can be used to provide very quick
+        start.
         """
         self._check_event_loop_supported()
+
         # Paho checks the arguments first: change nothing if they are wrong.
         super().connect_async(
             host, port, keepalive, bind_address, bind_port, clean_start, properties
         )
         self._start_delivering()
+
         # Paho's connect() connects itself, after it calls connect_async().
         self._is_connect_async = not self._is_blocking_connect
         if self._is_connect_async and self._loop_misc_task is not None:
@@ -433,6 +447,7 @@ class AsyncioPahoClient(paho.Client):
         except BaseException:
             if not self._reconnect_attempted:
                 raise  # Paho rejected the arguments and changed nothing.
+
             # As with Paho, a failed connect() does not connect in the background,
             # so calls still waiting for a reconnect fail.
             if self._loop_misc_task is not None:
@@ -509,7 +524,8 @@ class AsyncioPahoClient(paho.Client):
             self._asyncio_listeners._on_connect_fail_forwarder,
         ):
             raise RuntimeError(
-                "async_connect cannot be used when on_connect or on_connect_fail is set. "
+                "async_connect cannot be used when on_connect or on_connect_fail "
+                "is set. "
                 "Use asyncio_listeners instead of setting on_connect."
             )
 
@@ -567,6 +583,7 @@ class AsyncioPahoClient(paho.Client):
 
         info = super().publish(topic, payload, qos, retain, properties)
         mid: int = info.mid
+
         # Raises if Paho did not accept the message, e.g. when not connected.
         if _is_published(info):
             return mid
@@ -582,6 +599,7 @@ class AsyncioPahoClient(paho.Client):
             resendable=qos > 0,
             info=info,
         )
+
         # Paho does not keep QoS 0 messages, and may give one the mid of a QoS
         # 1 or 2 message in flight: they wait under different keys.
         key = ("publish", mid) if qos > 0 else ("publish qos 0", mid)
@@ -704,18 +722,26 @@ class AsyncioPahoClient(paho.Client):
     def loop_start(self) -> None:
         """Invalid operation."""
         raise NotImplementedError(
-            "The threaded interface of loop_start() cannot be used with AsyncioPahoClient."
+            "The threaded interface of loop_start() cannot be used with "
+            "AsyncioPahoClient."
         )
 
     def loop_stop(self, force: bool = ...) -> None:
         """Invalid operation."""
         raise NotImplementedError(
-            "The threaded interface of loop_stop() cannot be used with AsyncioPahoClient."
+            "The threaded interface of loop_stop() cannot be used with "
+            "AsyncioPahoClient."
         )
+
+    # The client registers its socket with the event loop when Paho opens and
+    # closes it, in reconnect() and _sock_close() below, not in on_socket_open
+    # and on_socket_close: Paho calls those while it holds a lock that is not
+    # reentrant, so reconnect() called from a Paho callback would deadlock.
 
     def reconnect(self) -> int:
         """Reconnect the client after a disconnect. See Paho Client."""
         self._reconnect_attempted = True
+
         # This is the connect that connect_async() asked the task for.
         self._is_connect_async = False
         self._start_delivering()
@@ -746,7 +772,9 @@ class AsyncioPahoClient(paho.Client):
             self._event_loop.add_reader(sock, self._on_socket_readable)
         except NotImplementedError as ex:
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
-        # When transport="websockets", sock is WebsocketWrapper which has no setsockopt:
+
+        # When transport="websockets", sock is WebsocketWrapper, which has no
+        # setsockopt().
         if isinstance(sock, socket.socket):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
         self._ensure_loop_misc_started()
@@ -754,6 +782,7 @@ class AsyncioPahoClient(paho.Client):
     def _on_socket_readable(self) -> None:
         sock = self._socket()
         self._run_network_call(self.loop_read)
+
         # With TLS, the SSL object may have read more packets from the socket
         # than loop_read() handled, and the socket is then not readable again.
         # Paho's own loop() checks pending() for the same reason. Read them in
@@ -833,6 +862,7 @@ class AsyncioPahoClient(paho.Client):
             self._fail_pending(
                 "the connection was lost", keep_resendable=self._reconnect_on_failure
             )
+
         # The calls for QoS 0 messages have failed or been answered.
         self._unwritten_qos0.clear()
 
@@ -850,6 +880,7 @@ class AsyncioPahoClient(paho.Client):
     ) -> None:
         with contextlib.suppress(NotImplementedError):  # See remove_reader above.
             self._event_loop.remove_writer(sock)
+
         # Paho has written all it had, also when the user called loop_write().
         self._answer_written_qos0()
         self._call_user_callback("on_socket_unregister_write", (client, userdata, sock))
@@ -879,6 +910,7 @@ class AsyncioPahoClient(paho.Client):
         # the broker stops reading, so that the socket does not leak and calls
         # waiting for the broker fail.
         deadline = self._event_loop.time() + self._DISCONNECT_TIMEOUT
+
         # _sock_close is private Paho API, not in paho-mqtt-stubs.
         while self._socket() is sock:
             if self._event_loop.time() >= deadline:
@@ -943,6 +975,7 @@ class AsyncioPahoClient(paho.Client):
             self._log(
                 paho.MQTT_LOG_WARNING, "Exception raised by loop_misc task: %r", ex
             )
+
         # The client does not reconnect without this task, so messages waiting
         # for a reconnect will not be published. Skip this if disconnect()
         # stopped the task (it fails the calls itself and clears the task), or
@@ -961,6 +994,7 @@ class AsyncioPahoClient(paho.Client):
                     for key, call in list(self._pending_calls.items()):
                         if key[0] == "connect" and not call.future.done():
                             call.future.set_exception(ex)
+
                     # A socket may be open if the failure came after Paho opened
                     # it, e.g. when add_reader() is not supported. Let Paho close
                     # it, so that disconnect() does not use it and it does not
@@ -1050,6 +1084,7 @@ class _Listeners:
         self._event_loop = loop
         self._async_listeners: dict[_EventType, list[Any]] = {}
         self._log = log
+
         # Keep references to running listener tasks. The event loop only keeps
         # weak references, and the client waits for them on exit.
         self._tasks: set[asyncio.Task[None]] = set()

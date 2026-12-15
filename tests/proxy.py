@@ -14,8 +14,10 @@ class DroppingProxy:
         self._writers: list[asyncio.StreamWriter] = []
         self._handlers: set[asyncio.Task[None]] = set()
         self.port = 0
+
         # While true, data from the target is discarded, as if it never answered.
         self.discard_from_target = False
+
         # While true, nothing is read from the client, as from a stuck target.
         self.stop_reading_from_client = False
 
@@ -29,6 +31,7 @@ class DroppingProxy:
         self.drop()
         if self._server is not None:
             self._server.close()
+
         # Let the handlers see the closed connections and end.
         if self._handlers:
             await asyncio.wait(self._handlers, timeout=5)

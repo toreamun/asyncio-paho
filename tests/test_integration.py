@@ -62,7 +62,8 @@ async def test_connect_publish_subscribe(caplog):
         assert subscribe_result[0] == paho.MQTT_ERR_SUCCESS
 
         print(
-            f"Connected and subscribed to topic {test_topic} with result {subscribe_result}"
+            f"Connected and subscribed to topic {test_topic} "
+            f"with result {subscribe_result}"
         )
 
     def on_connect_fail(client: paho.Client, userdata: Any) -> None:
@@ -119,7 +120,8 @@ async def test_async_connect_publish_subscribe(caplog, protocol, qos):
         subscribe_result = await client.asyncio_subscribe(test_topic, qos=2)
         assert subscribe_result[0] == paho.MQTT_ERR_SUCCESS
         print(
-            f"Connected and subscribed to topic {test_topic} with result {subscribe_result}"
+            f"Connected and subscribed to topic {test_topic} "
+            f"with result {subscribe_result}"
         )
         nonlocal subscribed_future
         subscribed_future.set_result(subscribe_result)
@@ -295,6 +297,7 @@ async def test_asyncio_unsubscribe(capsys, protocol):
         await asyncio.sleep(0.5)  # Give a stray message time to arrive.
 
     assert received == [b"before"]
+
     # The library must not write to stdout.
     assert capsys.readouterr().out == ""
 
@@ -345,6 +348,7 @@ async def test_user_socket_callbacks_after_reconnect():
 
             proxy.drop()
             await _wait_until(lambda: "close" in calls)
+
             # New sockets may get the file descriptor of the client's old socket.
             for _ in range(5):
                 _, writer = await asyncio.open_connection(MQTT_HOST, MQTT_PORT)
@@ -498,6 +502,7 @@ async def test_asyncio_publish_qos0_lost_connection_raises():
             client.reconnect_delay_set(0, 1)
             await client.asyncio_connect("127.0.0.1", proxy.port)
             tasks = _start_publishes(client, qos=0)
+
             # The client writes from the event loop, so the publishes are still
             # queued when the connection drops.
             await asyncio.sleep(0)
@@ -525,6 +530,7 @@ async def test_asyncio_publish_qos1_survives_reconnect():
             client.reconnect_delay_set(0, 1)
             await client.asyncio_connect("127.0.0.1", proxy.port)
             tasks = _start_publishes(client, qos=1)
+
             # The client writes from the event loop, so the publishes are still
             # queued when the connection drops.
             await asyncio.sleep(0)
@@ -698,6 +704,7 @@ async def test_exit_sends_queued_messages_and_closes_socket():
 
         async with AsyncioPahoClient() as client:
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+
             # Fewer than Paho's limit of 20 QoS 1 messages in flight: Paho holds
             # back messages over the limit until it gets a PUBACK.
             for i in range(15):
@@ -724,6 +731,7 @@ async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog)
             client.on_disconnect = lambda _c, _u, rc: disconnects.append(rc)
             await client.asyncio_connect("127.0.0.1", proxy.port)
             proxy.stop_reading_from_client = True
+
             # Far more than the socket buffers between client and proxy hold.
             for _ in range(200):
                 client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
@@ -738,6 +746,7 @@ async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog)
     assert any("DISCONNECT" in line and "timeout" in line.lower() for line in logs), (
         logs
     )
+
     # 0, as Paho reports a connection lost while the client disconnects.
     assert disconnects == [paho.MQTT_ERR_SUCCESS]
 
@@ -823,6 +832,7 @@ async def test_ack_received_just_before_socket_close_succeeds():
             )
             await _wait_until(lambda: bool(client._pending_calls))
             ((_, mid),) = client._pending_calls
+
             # What Paho does when it reads a SUBACK and then loses the connection
             # in the same loop step.
             client.on_subscribe(client, None, mid, (0,))
@@ -1264,6 +1274,7 @@ async def test_user_reconnect_without_reconnect_on_failure_keeps_client_running(
 
             client.loop_misc = recording_loop_misc  # type: ignore[method-assign]
             proxy.drop()
+
             # The task has seen the lost connection, and waits a second before
             # it checks again.
             await _wait_until(lambda: saw_no_connection)
@@ -1318,6 +1329,7 @@ async def test_disconnect_fails_asyncio_connect_at_once():
                 client.asyncio_connect("127.0.0.1", proxy.port)
             )
             await _wait_until(lambda: client.socket() is not None)
+
             # Fill the socket buffers, so that DISCONNECT is not sent at once.
             for _ in range(200):
                 client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
@@ -1474,6 +1486,7 @@ async def test_tls_data_buffered_by_ssl_is_read(tls_broker: Callable[..., int]):
     async with AsyncioPahoClient() as client:
         client.tls_set_context(context)
         client.on_message = lambda c, u, msg: received.append(msg.topic)
+
         # The keepalive would bring more data, and so hide the problem.
         await client.asyncio_connect("127.0.0.1", port, keepalive=60)
         first = asyncio.create_task(client.asyncio_subscribe("a"))
