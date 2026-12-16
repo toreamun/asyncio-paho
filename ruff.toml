@@ -1,0 +1,9 @@
+# Ruff configuration (linting and formatting).
+target-version = "py38"
+line-length = 88
+
+[lint]
+# Ruff's default rules, plus import sorting, bugbear, simplifications,
+# pyupgrade and blind-except. Intentional broad excepts are marked with
+# a `noqa: BLE001` comment stating why.
+extend-select = ["I", "B", "SIM", "UP", "BLE001"]

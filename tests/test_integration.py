@@ -1,4 +1,5 @@
 """AsyncioPahoClient integration tests."""
+
 from __future__ import annotations
 
 import asyncio
@@ -8,28 +9,30 @@ from typing import Any
 
 import paho.mqtt.client as paho
 import pytest
+
 from asyncio_paho import AsyncioPahoClient
 from asyncio_paho.client import AsyncioMqttAuthError
 
+from .broker_config import MQTT_HOST, MQTT_PORT, MQTT_PORT_AUTH
+
 TOPIC = "asyncioclient"
-MQTT_HOST = "test.mosquitto.org"
-MQTT_PORT_TCP_AUTH = 1884
 
 
 @pytest.mark.asyncio
-async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, caplog):
+@pytest.mark.broker
+async def test_connect_publish_subscribe(caplog):
     """Test connect."""
     caplog.set_level(logging.DEBUG)
+    loop = asyncio.get_running_loop()
 
-    subscribed_future = event_loop.create_future()
-    done_future = event_loop.create_future()
+    subscribed_future = loop.create_future()
+    done_future = loop.create_future()
     subscribe_result: tuple[int, int] = (-1, -1)
     test_topic = f"{TOPIC}/{uuid.uuid4()}"
 
     def on_connect(
         client: paho.Client, userdata: Any, flags_dict: dict[str, Any], result: int
     ) -> None:
-        # pylint: disable=unused-argument
         nonlocal subscribe_result
         subscribe_result = client.subscribe(test_topic)
 
@@ -40,13 +43,11 @@ async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, 
         )
 
     def on_connect_fail(client: paho.Client, userdata: Any) -> None:
-        # pylint: disable=unused-argument
         print("Connect failed")
 
     def on_subscribe(
         client: paho.Client, userdata: Any, mid: int, granted_qos: tuple[int, ...]
     ) -> None:
-        # pylint: disable=unused-argument
         print("Subscription done.")
 
         nonlocal subscribe_result
@@ -55,22 +56,20 @@ async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, 
         subscribed_future.set_result(None)
 
     def on_message(client, userdata, msg: paho.MQTTMessage):
-        # pylint: disable=unused-argument
-        print(f"Received from {msg.topic}: {str(msg.payload)}")
+        print(f"Received from {msg.topic}: {msg.payload!s}")
         done_future.set_result(msg.payload)
 
     def on_log(client, userdata, level, buf):
-        # pylint: disable=unused-argument
         print(f"LOG: {buf}")
 
-    async with AsyncioPahoClient(loop=event_loop) as client:
+    async with AsyncioPahoClient(loop=loop) as client:
         client.on_connect = on_connect
         client.on_connect_fail = on_connect_fail
         client.on_subscribe = on_subscribe
         client.on_message = on_message
         client.on_log = on_log
 
-        client.connect_async(MQTT_HOST)
+        client.connect_async(MQTT_HOST, MQTT_PORT)
 
         # wait for subscription be done before publishing
         await subscribed_future
@@ -82,15 +81,15 @@ async def test_connect_publish_subscribe(event_loop: asyncio.AbstractEventLoop, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.broker
 @pytest.mark.parametrize("protocol", [paho.MQTTv31, paho.MQTTv311, paho.MQTTv5])
 @pytest.mark.parametrize("qos", [0, 1, 2])
-async def test_async_connect_publish_subscribe(
-    event_loop: asyncio.AbstractEventLoop, caplog, protocol, qos
-):
+async def test_async_connect_publish_subscribe(caplog, protocol, qos):
     """Test connect."""
     caplog.set_level(logging.DEBUG)
-    subscribed_future = event_loop.create_future()
-    received_future = event_loop.create_future()
+    loop = asyncio.get_running_loop()
+    subscribed_future = loop.create_future()
+    received_future = loop.create_future()
     test_topic = f"{TOPIC}/{protocol}/{uuid.uuid4()}"
 
     async def on_connect() -> None:
@@ -108,7 +107,6 @@ async def test_async_connect_publish_subscribe(
         flags_dict: dict[str, Any],
         result: int,
     ) -> None:
-        # pylint: disable=unused-argument
         await on_connect()
 
     async def on_connect_v5_async(
@@ -118,16 +116,14 @@ async def test_async_connect_publish_subscribe(
         reason_code: paho.ReasonCodes,
         properties: paho.Properties,
     ) -> None:
-        # pylint: disable=unused-argument
         await on_connect()
 
     async def on_message_async(client, userdata, msg: paho.MQTTMessage):
-        # pylint: disable=unused-argument
-        print(f"Received from {msg.topic}: {str(msg.payload)}")
+        print(f"Received from {msg.topic}: {msg.payload!s}")
         nonlocal received_future
         received_future.set_result(msg)
 
-    async with AsyncioPahoClient(loop=event_loop, protocol=protocol) as client:
+    async with AsyncioPahoClient(loop=loop, protocol=protocol) as client:
         if protocol == paho.MQTTv5:
             #            client.asyncio_listeners.add_on_connect(on_connect_v3_async)
             client.asyncio_listeners.add_on_connect(on_connect_v5_async)
@@ -137,7 +133,7 @@ async def test_async_connect_publish_subscribe(
         client.asyncio_listeners.add_on_message(on_message_async)
         client.on_log = lambda client, userdata, level, buf: print(f"LOG: {buf}")
 
-        await client.asyncio_connect(MQTT_HOST)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
         await subscribed_future
 
         await client.asyncio_publish(test_topic, "this is a test", qos=qos)
@@ -147,35 +143,34 @@ async def test_async_connect_publish_subscribe(
 
 
 @pytest.mark.asyncio
+@pytest.mark.broker
 @pytest.mark.parametrize("protocol", [paho.MQTTv31, paho.MQTTv311, paho.MQTTv5])
 @pytest.mark.parametrize("qos", [0, 1, 2])
-async def test_async_connect_publish_subscribe_retained(
-    event_loop: asyncio.AbstractEventLoop, caplog, protocol, qos
-):
+async def test_async_connect_publish_subscribe_retained(caplog, protocol, qos):
     """Test connect."""
     caplog.set_level(logging.DEBUG)
-    received_future = event_loop.create_future()
+    loop = asyncio.get_running_loop()
+    received_future = loop.create_future()
     test_topic = f"{TOPIC}/{uuid.uuid4()}"
 
-    async with AsyncioPahoClient(loop=event_loop, protocol=protocol) as client_send:
+    async with AsyncioPahoClient(loop=loop, protocol=protocol) as client_send:
         client_send.on_log = lambda client, userdata, level, buf: print(f"LOG: {buf}")
-        await client_send.asyncio_connect(MQTT_HOST)
+        await client_send.asyncio_connect(MQTT_HOST, MQTT_PORT)
         await client_send.asyncio_publish(
             test_topic, "this is a test", qos=qos, retain=True
         )
 
     async def on_message_async(client, userdata, msg: paho.MQTTMessage):
-        # pylint: disable=unused-argument
-        print(f"Received from {msg.topic}: {str(msg.payload)}")
+        print(f"Received from {msg.topic}: {msg.payload!s}")
         nonlocal received_future
         received_future.set_result(msg)
 
-    async with AsyncioPahoClient(loop=event_loop, protocol=protocol) as client_retained:
+    async with AsyncioPahoClient(loop=loop, protocol=protocol) as client_retained:
         client_retained.on_log = lambda client, userdata, level, buf: print(
             f"LOG: {buf}"
         )
         client_retained.asyncio_listeners.add_on_message(on_message_async)
-        await client_retained.asyncio_connect(MQTT_HOST)
+        await client_retained.asyncio_connect(MQTT_HOST, MQTT_PORT)
         await client_retained.asyncio_subscribe(test_topic)
 
         received: paho.MQTTMessage = await received_future
@@ -187,23 +182,24 @@ async def test_async_connect_publish_subscribe_retained(
 
 
 @pytest.mark.asyncio
-async def test_connect_connection_refused(
-    event_loop: asyncio.AbstractEventLoop, caplog
-):
+async def test_connect_connection_refused(caplog):
     """Test ConnectionRefusedError."""
     caplog.set_level(logging.DEBUG)
+    loop = asyncio.get_running_loop()
 
-    async with AsyncioPahoClient(loop=event_loop) as client:
+    async with AsyncioPahoClient(loop=loop) as client:
         with pytest.raises(ConnectionRefusedError):
             await client.asyncio_connect("127.0.0.1", 1)
 
 
 @pytest.mark.asyncio
-async def test_connect_not_authorised(event_loop: asyncio.AbstractEventLoop, caplog):
-    """Test ConnectionRefusedError."""
+@pytest.mark.broker
+async def test_connect_not_authorised(caplog):
+    """Test AsyncioMqttAuthError."""
     caplog.set_level(logging.DEBUG)
+    loop = asyncio.get_running_loop()
 
-    async with AsyncioPahoClient(loop=event_loop) as client:
+    async with AsyncioPahoClient(loop=loop) as client:
         client.username_pw_set("unknown_username", "")
         with pytest.raises(AsyncioMqttAuthError):
-            await client.asyncio_connect(MQTT_HOST, MQTT_PORT_TCP_AUTH)
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT_AUTH)

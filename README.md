@@ -42,7 +42,6 @@ client.connect_async("mqtt.eclipseprojects.io")
 # do mqtt stuff
 
 client.Disconnect()
-
 ```
 
 ### Asynchronous Context Manager
@@ -54,7 +53,6 @@ async with AsyncioPahoClient() as client:
     client.connect_async("mqtt.eclipseprojects.io")
 
     # do mqtt stuff - client.Disconnect() is called when exiting context.
-
 ```
 
 ## Extensions
@@ -78,8 +76,10 @@ The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#subsc
 async def on_connect_async(client, userdata, flags_dict, result):
     await client.asyncio_subscribe("mytopic")
 
+
 async def on_message_async(client, userdata, msg):
     print(f"Received from {msg.topic}: {str(msg.payload)}")
+
 
 async with AsyncioPahoClient() as client:
     client.asyncio_listeners.add_on_connect(on_connect_async)
@@ -101,9 +101,9 @@ Paho has a lot of callbacks. Async alternatives have been added for some of them
 | [on_publish](https://github.com/eclipse/paho.mqtt.python#on_publish)                     | asyncio_listeners.add_on_publish()       | a message that was to be sent using the publish() call has completed transmission to the broker |
 
 ```python
-
 async def on_connect_async(client, userdata, message) -> None:
     client.subscribe("mytopic")
+
 
 async with AsyncioPahoClient() as client:
     client.asyncio_add_on_connect_listener(on_connect_async)

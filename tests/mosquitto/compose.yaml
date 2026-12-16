@@ -1,0 +1,28 @@
+# Test broker for the test suite. Not for production use.
+#   Start:  docker compose -f tests/mosquitto/compose.yaml up -d --wait
+#   Remove: docker compose -f tests/mosquitto/compose.yaml down -v
+# Ports are kept away from 1883/1884 so that a local broker does not
+# interfere with the tests.
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.1.4-alpine  # listener_allow_anonymous needs 2.1
+    ports:
+      - "127.0.0.1:18830:1883"
+      - "127.0.0.1:18831:1884"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    # The password file is recreated at every start so that it gets the owner and
+    # permissions Mosquitto requires.
+    command: >-
+      sh -c "rm -f /mosquitto/data/passwd
+      && mosquitto_passwd -c -b /mosquitto/data/passwd test-user test-password
+      && chown mosquitto:mosquitto /mosquitto/data/passwd
+      && chmod 0700 /mosquitto/data/passwd
+      && exec mosquitto -c /mosquitto/config/mosquitto.conf"
+    # Docker accepts connections on the published ports before Mosquitto
+    # listens. The health check lets `up --wait` wait for the broker itself.
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-h", "127.0.0.1", "-p", "1883", "-t", "$$SYS/broker/version", "-C", "1", "-W", "2"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
