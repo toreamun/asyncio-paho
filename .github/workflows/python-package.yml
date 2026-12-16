@@ -26,8 +26,6 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-24.04
-    # Not yet required: mypy --strict reports errors in the existing code.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -46,6 +44,7 @@ jobs:
     # ubuntu-24.04 rather than ubuntu-latest: setup-python provides
     # Python 3.8 and 3.9 only up to Ubuntu 24.04.
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -66,9 +65,7 @@ jobs:
     # Only tests that need no broker: service containers and Linux images
     # are not available on Windows runners.
     runs-on: windows-latest
-    # Not yet required: the default ProactorEventLoop on Windows does not
-    # support add_reader/add_writer.
-    continue-on-error: true
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

@@ -1,0 +1,10 @@
+graft tests
+include conftest.py
+global-exclude __pycache__ *.py[cod]
+# setuptools-scm adds every file tracked by git; keep the sdist to the package,
+# its tests and the license.
+prune .github
+prune .vscode
+prune docs
+exclude .gitignore .gitattributes .git_archival.txt GLOSSARY.md ruff.toml
+exclude requirements.txt requirements-dev.txt

@@ -1,0 +1,835 @@
+"""Corner cases: connection lifecycle, message ids and acks, callbacks, the loop."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import socket
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+
+import paho.mqtt.client as paho
+import pytest
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.properties import Properties
+from paho.mqtt.subscribeoptions import SubscribeOptions
+
+from asyncio_paho import AsyncioPahoClient
+from asyncio_paho.client import (
+    AsyncioMqttAuthError,
+    AsyncioMqttConnectError,
+    AsyncioMqttPublishError,
+    AsyncioMqttSubscribeError,
+)
+
+from .broker_config import MQTT_HOST, MQTT_PORT
+from .helpers import _wait_until, needs_add_reader
+from .proxy import DroppingProxy
+
+
+def _topic() -> str:
+    return f"asyncio-paho/test/{uuid.uuid4()}"
+
+
+def _unused_port() -> int:
+    with socket.socket() as sock:  # Find a port where nobody listens.
+        sock.bind(("127.0.0.1", 0))
+        port: int = sock.getsockname()[1]
+    return port
+
+
+@asynccontextmanager
+async def _proxy() -> AsyncIterator[DroppingProxy]:
+    proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
+    await proxy.start()
+    try:
+        yield proxy
+    finally:
+        await proxy.close()
+
+
+@asynccontextmanager
+async def _fake_broker(
+    answer: Callable[[int, bytes], bytes],
+) -> AsyncIterator[int]:
+    """Run a minimal MQTT broker on this loop, and yield its port.
+
+    answer(first byte, body) returns what the broker writes for a packet.
+    """
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            while True:
+                header = await reader.read(1)
+                if not header:
+                    break
+                length, multiplier = 0, 1
+                while True:
+                    byte = (await reader.readexactly(1))[0]
+                    length += (byte & 127) * multiplier
+                    multiplier *= 128
+                    if not byte & 128:
+                        break
+                body = await reader.readexactly(length)
+                writer.write(answer(header[0], body))
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield server.sockets[0].getsockname()[1]
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@asynccontextmanager
+async def _subscriber(topic: str, received: list[bytes]) -> AsyncIterator[None]:
+    """A second client, connected straight to the broker, that collects payloads."""
+    async with AsyncioPahoClient() as subscriber:
+        subscriber.on_message = lambda c, u, msg: received.append(msg.payload)
+        await subscriber.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await subscriber.asyncio_subscribe(topic, qos=1)
+        yield
+
+
+# --- Connection lifecycle ---------------------------------------------------
+
+
+@needs_add_reader
+async def test_failed_first_connect_async_is_not_retried_as_in_paho():
+    """connect_async() to a port where nobody listens fails once.
+
+    As Paho's loop_forever() with retry_first_connection=False: on_connect_fail
+    is called, and the client stops, so that waiting calls do not hang.
+    """
+    fails: list[int] = []
+    async with AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0, 1)
+        client.on_connect_fail = lambda c, u: fails.append(1)
+        client.connect_async("127.0.0.1", _unused_port())
+        await _wait_until(lambda: client._stopped_reason is not None)
+        await asyncio.sleep(1.5)  # Longer than the reconnect delay.
+        assert fails == [1]
+        with pytest.raises(AsyncioMqttPublishError, match="stopped reconnecting"):
+            await client.asyncio_publish(_topic(), b"x", qos=1)
+
+
+@needs_add_reader
+async def test_connect_to_unknown_host_raises_oserror():
+    """A host name that does not resolve raises OSError, as the README says."""
+    async with AsyncioPahoClient() as client:
+        with pytest.raises(OSError):
+            await client.asyncio_connect("nonexistent.invalid", 1883)
+
+
+@needs_add_reader
+@pytest.mark.parametrize(
+    ("result_code", "error"),
+    [
+        (1, AsyncioMqttConnectError),
+        (2, AsyncioMqttConnectError),
+        (3, AsyncioMqttConnectError),
+        (4, AsyncioMqttAuthError),
+        (5, AsyncioMqttAuthError),
+    ],
+)
+async def test_connack_refusal_raises_by_result_code(result_code, error):
+    """Each MQTT 3.1.1 refusal code raises its exception, with the code."""
+
+    def answer(first_byte: int, body: bytes) -> bytes:
+        return bytes([0x20, 2, 0, result_code]) if first_byte == 0x10 else b""
+
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        with pytest.raises(AsyncioMqttConnectError) as excinfo:
+            await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+    assert type(excinfo.value) is error
+    assert excinfo.value.result_code == result_code
+
+
+@needs_add_reader
+async def test_ignore_connect_error_returns_the_refusal():
+    """With ignore_connect_error, asyncio_connect returns the refusal code."""
+
+    def answer(first_byte: int, body: bytes) -> bytes:
+        return b"\x20\x02\x00\x05" if first_byte == 0x10 else b""
+
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        result = await asyncio.wait_for(
+            client.asyncio_connect("127.0.0.1", port, ignore_connect_error=True), 5
+        )
+        assert result == 5
+        assert not client.is_connected()
+
+
+@pytest.mark.broker
+async def test_asyncio_connect_that_times_out_leaves_no_pending_call():
+    """An asyncio_connect cancelled by wait_for removes its pending call."""
+    async with _proxy() as proxy:
+        proxy.discard_from_target = True  # No CONNACK.
+        async with AsyncioPahoClient() as client:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    client.asyncio_connect("127.0.0.1", proxy.port), 0.5
+                )
+            assert client._pending_calls == {}
+        assert client.socket() is None
+
+
+@pytest.mark.broker
+async def test_concurrent_asyncio_connect_calls_open_one_connection():
+    """Two asyncio_connect calls at once both succeed on one connection."""
+    opened: list[Any] = []
+    async with AsyncioPahoClient() as client:
+        client.on_socket_open = lambda c, u, sock: opened.append(sock)
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                client.asyncio_connect(MQTT_HOST, MQTT_PORT),
+                client.asyncio_connect(MQTT_HOST, MQTT_PORT),
+            ),
+            5,
+        )
+        assert results == [paho.MQTT_ERR_SUCCESS, paho.MQTT_ERR_SUCCESS]
+        assert len(opened) == 1
+
+
+@pytest.mark.broker
+async def test_keepalive_detects_a_broker_that_stops_answering():
+    """Paho's keepalive check ends a connection whose broker stopped answering.
+
+    A waiting SUBSCRIBE fails within about two keepalive intervals, and a
+    QoS 1 message is sent again when the broker answers again.
+    """
+    topic = _topic()
+    disconnects: list[int] = []
+    async with _proxy() as proxy, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0, 1)
+        client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+        await client.asyncio_connect("127.0.0.1", proxy.port, keepalive=2)
+        proxy.discard_from_target = True
+        subscribe = asyncio.create_task(client.asyncio_subscribe(topic))
+        publish = asyncio.create_task(client.asyncio_publish(topic, b"x", qos=1))
+        with pytest.raises(AsyncioMqttSubscribeError):
+            await asyncio.wait_for(subscribe, 10)
+        assert paho.MQTT_ERR_KEEPALIVE in disconnects
+        proxy.discard_from_target = False
+        assert await asyncio.wait_for(publish, 10) > 0
+
+
+@pytest.mark.broker
+async def test_cancelled_exit_still_closes_the_socket(monkeypatch):
+    """Exit cancelled while it waits for a stuck broker still closes the socket."""
+    monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
+    async with _proxy() as proxy:
+        client = AsyncioPahoClient()
+        await client.__aenter__()
+        await client.asyncio_connect("127.0.0.1", proxy.port)
+        proxy.stop_reading_from_client = True
+        for _ in range(200):  # Far more than the socket buffers hold.
+            client.publish("asyncio-paho/test", b"x" * 200000, qos=0)
+        exit_task = asyncio.create_task(client.__aexit__(None, None, None))
+        await asyncio.sleep(0.1)
+        exit_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await exit_task
+        await _wait_until(lambda: client.socket() is None, timeout=3)
+
+
+@pytest.mark.broker
+async def test_exit_during_a_long_reconnect_wait_is_quick():
+    """Exit does not wait out the reconnect delay, and fails the waiting calls."""
+    topic = _topic()
+    loop = asyncio.get_running_loop()
+    async with _proxy() as proxy:
+        async with AsyncioPahoClient() as client:
+            client.reconnect_delay_set(30, 30)
+            await client.asyncio_connect("127.0.0.1", proxy.port)
+            proxy.discard_from_target = True  # No PUBACK.
+            publish = asyncio.create_task(client.asyncio_publish(topic, b"x", qos=1))
+            await _wait_until(lambda: bool(client._pending_calls))
+            await proxy.close()
+            await _wait_until(lambda: client.socket() is None)
+            # Paho's reconnect delay is set when the reconnect wait starts.
+            await _wait_until(lambda: client._reconnect_delay is not None)
+            start = loop.time()
+        assert loop.time() - start < 1
+        assert client._loop_misc_task is None
+    with pytest.raises(AsyncioMqttPublishError):
+        await publish
+
+
+@pytest.mark.broker
+async def test_client_works_again_after_exit():
+    """A client can connect and publish again after exit, with its listeners."""
+    topic = _topic()
+    connects: list[int] = []
+
+    async def on_connect(*args: Any) -> None:
+        connects.append(1)
+
+    client = AsyncioPahoClient()
+    client.asyncio_listeners.add_on_connect(on_connect)
+    for round_ in (1, 2):
+        async with client:
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+            mid = await asyncio.wait_for(client.asyncio_publish(topic, b"x", qos=1), 5)
+            assert mid > 0
+            await _wait_until(lambda: len(connects) == round_)  # noqa: B023
+        assert client.socket() is None
+
+
+async def test_exit_twice_and_without_a_connection():
+    """Exit works on a client that never connected, and when called twice."""
+    client = AsyncioPahoClient()
+    await client.__aexit__(None, None, None)
+    await client.__aexit__(None, None, None)
+    assert client.socket() is None
+
+
+# --- Messages, message ids and acks -----------------------------------------
+
+
+@pytest.mark.broker
+async def test_cancelled_asyncio_publish_leaves_no_pending_call():
+    """A cancelled asyncio_publish removes its pending call.
+
+    The PUBACK that comes later does no harm, and the client goes on working.
+    """
+    topic = _topic()
+    acked: list[int] = []
+    connects: list[int] = []
+
+    async def on_publish(c: Any, u: Any, mid: int) -> None:
+        acked.append(mid)
+
+    async def on_connect(*args: Any) -> None:
+        connects.append(1)
+
+    async with _proxy() as proxy, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0, 1)
+        client.asyncio_listeners.add_on_publish(on_publish)
+        client.asyncio_listeners.add_on_connect(on_connect)
+        await client.asyncio_connect("127.0.0.1", proxy.port)
+        proxy.discard_from_target = True  # No PUBACK.
+        task = asyncio.create_task(client.asyncio_publish(topic, b"x", qos=1))
+        await _wait_until(lambda: bool(client._pending_calls))
+        ((_, mid),) = client._pending_calls
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._pending_calls == {}
+        proxy.discard_from_target = False
+        proxy.drop()  # Paho sends the message again, and gets its PUBACK.
+        await _wait_until(lambda: len(connects) == 2)
+        await _wait_until(lambda: mid in acked)
+        assert await asyncio.wait_for(client.asyncio_publish(topic, b"y", qos=1), 5)
+
+
+@pytest.mark.broker
+async def test_reused_message_id_fails_the_earlier_call():
+    """A call whose mid Paho gives to a new request fails instead of hanging."""
+    async with _proxy() as proxy, AsyncioPahoClient() as client:
+        await client.asyncio_connect("127.0.0.1", proxy.port)
+        proxy.discard_from_target = True  # No SUBACK.
+        first = asyncio.create_task(client.asyncio_subscribe(_topic()))
+        await _wait_until(lambda: bool(client._pending_calls))
+        ((_, mid),) = client._pending_calls
+        client._last_mid = mid - 1  # Paho's next mid is then the same.
+        second = asyncio.create_task(client.asyncio_subscribe(_topic()))
+        with pytest.raises(AsyncioMqttSubscribeError, match="reused"):
+            await asyncio.wait_for(first, 5)
+        second.cancel()
+
+
+@pytest.mark.broker
+async def test_full_message_queue_raises_value_error():
+    """A publish over max_queued_messages raises ValueError, as Paho's publish().
+
+    The queued messages are still published.
+    """
+    topic = _topic()
+    async with _proxy() as proxy, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0, 1)
+        client.max_queued_messages_set(2)
+        await client.asyncio_connect("127.0.0.1", proxy.port)
+        proxy.discard_from_target = True  # No PUBACK.
+        queued = [
+            asyncio.create_task(client.asyncio_publish(topic, b"x", qos=1))
+            for _ in range(2)
+        ]
+        await _wait_until(lambda: len(client._pending_calls) == 2)
+        with pytest.raises(ValueError):
+            await client.asyncio_publish(topic, b"y", qos=1)
+        proxy.discard_from_target = False
+        proxy.drop()  # Paho sends them again after the reconnect.
+        mids = await asyncio.wait_for(asyncio.gather(*queued), 10)
+        assert len(set(mids)) == 2
+
+
+@pytest.mark.broker
+async def test_many_concurrent_publishes_with_a_small_inflight_window():
+    """200 concurrent QoS 1 publishes with max_inflight 2 all complete."""
+    topic = _topic()
+    received: list[bytes] = []
+    async with _subscriber(topic, received), AsyncioPahoClient() as client:
+        client.max_inflight_messages_set(2)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        mids = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    client.asyncio_publish(topic, str(i).encode(), qos=1)
+                    for i in range(200)
+                )
+            ),
+            20,
+        )
+        assert len(set(mids)) == 200
+        await _wait_until(lambda: len(received) == 200, timeout=10)
+    assert sorted(received) == sorted(str(i).encode() for i in range(200))
+
+
+@pytest.mark.broker
+async def test_large_message_round_trip():
+    """A 1 MB QoS 1 message is written in parts and arrives whole."""
+    topic = _topic()
+    payload = bytes(range(256)) * 4096
+    received: list[bytes] = []
+    async with _subscriber(topic, received), AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await asyncio.wait_for(client.asyncio_publish(topic, payload, qos=1), 10)
+        await _wait_until(lambda: bool(received), timeout=10)
+    assert received == [payload]
+
+
+@pytest.mark.broker
+async def test_mqtt5_properties_and_subscribe_options():
+    """MQTT 5 properties and subscribe options reach the broker."""
+    local, other = _topic(), _topic()
+    received: list[paho.MQTTMessage] = []
+    async with AsyncioPahoClient(protocol=paho.MQTTv5) as client:
+        client.on_message = lambda c, u, msg: received.append(msg)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_subscribe(
+            local, options=SubscribeOptions(qos=1, noLocal=True)
+        )
+        await client.asyncio_subscribe(other, options=SubscribeOptions(qos=1))
+        properties = Properties(PacketTypes.PUBLISH)
+        properties.UserProperty = ("key", "value")
+        await client.asyncio_publish(local, b"own", qos=1)
+        await client.asyncio_publish(other, b"x", qos=1, properties=properties)
+        # The broker sends in order: a message on the noLocal topic would be first.
+        await _wait_until(lambda: bool(received))
+        assert [msg.topic for msg in received] == [other]
+        assert received[0].properties.UserProperty == [("key", "value")]
+        unsubscribe_properties = Properties(PacketTypes.UNSUBSCRIBE)
+        unsubscribe_properties.UserProperty = ("key", "value")
+        result = await client.asyncio_unsubscribe(
+            other, properties=unsubscribe_properties
+        )
+        assert result is not None
+        assert result[0] == paho.MQTT_ERR_SUCCESS
+
+
+@pytest.mark.broker
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda client: client.asyncio_publish("a/#", b"x"),
+        lambda client: client.asyncio_publish("a", b"x", qos=3),
+        lambda client: client.asyncio_publish("", b"x"),
+        lambda client: client.asyncio_publish("a", [1]),
+        lambda client: client.asyncio_subscribe("a/#/b"),
+    ],
+    ids=["wildcard topic", "qos 3", "empty topic", "list payload", "bad filter"],
+)
+async def test_invalid_arguments_raise_and_leave_no_pending_call(call):
+    """Paho rejects invalid arguments before anything waits for an answer."""
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        with pytest.raises((ValueError, TypeError)):
+            await call(client)
+        assert client._pending_calls == {}
+        assert client.is_connected()
+
+
+async def test_subscribe_and_unsubscribe_when_not_connected_do_not_wait():
+    """Not connected, they return (MQTT_ERR_NO_CONN, None) as Paho does."""
+    async with AsyncioPahoClient() as client:
+        assert await client.asyncio_subscribe("a/b") == (paho.MQTT_ERR_NO_CONN, None)
+        assert await client.asyncio_unsubscribe("a/b") == (
+            paho.MQTT_ERR_NO_CONN,
+            None,
+        )
+
+
+@pytest.mark.broker
+async def test_asyncio_publish_that_raises_when_not_connected_is_sent_later():
+    """As with Paho, a QoS 1 message published while not connected is sent later.
+
+    Paho queues the message and returns MQTT_ERR_NO_CONN, so asyncio_publish
+    raises, but Paho still sends the message when the client connects.
+    """
+    topic = _topic()
+    received: list[bytes] = []
+    async with _subscriber(topic, received), AsyncioPahoClient() as client:
+        with pytest.raises(RuntimeError):
+            await client.asyncio_publish(topic, b"early", qos=1)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await asyncio.wait_for(client.asyncio_publish(topic, b"later", qos=1), 5)
+        await _wait_until(lambda: len(received) == 2)
+    assert sorted(received) == [b"early", b"later"]
+
+
+@pytest.mark.broker
+@pytest.mark.parametrize("operation", ["subscribe", "unsubscribe"])
+async def test_empty_topic_list_raises_value_error(operation):
+    """An empty topic list raises ValueError, and the connection stays."""
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        sock = client.socket()
+        call = getattr(client, f"asyncio_{operation}")
+        with pytest.raises(ValueError):
+            await asyncio.wait_for(call([]), 5)
+        assert client.socket() is sock
+
+
+# --- Callbacks and listeners ------------------------------------------------
+
+
+@pytest.mark.broker
+async def test_high_priority_listener_first_and_removed_from_inside_a_listener():
+    """A high-priority listener runs first, and may remove itself."""
+    topic = _topic()
+    order: list[str] = []
+
+    async def high(*args: Any) -> None:
+        order.append("high")
+        remove_high()
+
+    async def normal(*args: Any) -> None:
+        order.append("normal")
+
+    async with AsyncioPahoClient() as client:
+        client.asyncio_listeners.add_on_publish(normal)
+        remove_high = client.asyncio_listeners.add_on_publish(high, is_high_pri=True)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_publish(topic, b"1", qos=1)
+        await _wait_until(lambda: len(order) == 2)
+        await client.asyncio_publish(topic, b"2", qos=1)
+        await _wait_until(lambda: len(order) == 3)
+    assert order == ["high", "normal", "normal"]
+
+
+@pytest.mark.broker
+async def test_async_message_callback_add_gets_only_its_topics():
+    """A topic listener gets its topics, and on_message listeners the rest."""
+    base = _topic()
+    by_topic: list[str] = []
+    others: list[str] = []
+
+    async def on_topic(c: Any, u: Any, msg: paho.MQTTMessage) -> None:
+        by_topic.append(msg.topic)
+
+    async def on_message(c: Any, u: Any, msg: paho.MQTTMessage) -> None:
+        others.append(msg.topic)
+
+    async with AsyncioPahoClient() as client:
+        client.asyncio_listeners.message_callback_add(f"{base}/a/+", on_topic)
+        client.asyncio_listeners.add_on_message(on_message)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_subscribe(f"{base}/#", qos=1)
+        await client.asyncio_publish(f"{base}/a/1", b"x", qos=1)
+        await client.asyncio_publish(f"{base}/b/1", b"x", qos=1)
+        await _wait_until(lambda: bool(by_topic and others))
+        client.message_callback_remove(f"{base}/a/+")
+        await client.asyncio_publish(f"{base}/a/2", b"x", qos=1)
+        await _wait_until(lambda: len(others) == 2)
+    assert by_topic == [f"{base}/a/1"]
+    assert others == [f"{base}/b/1", f"{base}/a/2"]
+
+
+@pytest.mark.broker
+@pytest.mark.parametrize(
+    ("protocol", "expected"),
+    [
+        (paho.MQTTv311, {"subscribe": 4, "unsubscribe": 3, "publish": 3}),
+        (paho.MQTTv5, {"subscribe": 5, "unsubscribe": 5, "publish": 3}),
+    ],
+)
+async def test_ack_listeners_get_the_arguments_of_the_protocol(protocol, expected):
+    """Listeners get Paho's callback arguments for MQTT 3.1.1 and MQTT 5."""
+    counts: dict[str, int] = {}
+
+    def recorder(name: str) -> Callable[..., Any]:
+        async def listener(*args: Any) -> None:
+            counts[name] = len(args)
+
+        return listener
+
+    async with AsyncioPahoClient(protocol=protocol) as client:
+        for name in expected:
+            getattr(client.asyncio_listeners, f"add_on_{name}")(recorder(name))
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        topic = _topic()
+        await client.asyncio_subscribe(topic)
+        await client.asyncio_unsubscribe(topic)
+        await client.asyncio_publish(topic, b"x", qos=1)
+        await _wait_until(lambda: len(counts) == 3)
+    assert counts == expected
+
+
+@pytest.mark.broker
+async def test_userdata_reaches_listeners():
+    """Listeners get the userdata given to the constructor or user_data_set()."""
+    seen: list[Any] = []
+
+    async def on_publish(c: Any, userdata: Any, mid: int) -> None:
+        seen.append(userdata)
+
+    async with AsyncioPahoClient(userdata="constructor") as client:
+        client.asyncio_listeners.add_on_publish(on_publish)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_publish(_topic(), b"x", qos=1)
+        await _wait_until(lambda: len(seen) == 1)
+        client.user_data_set("later")
+        await client.asyncio_publish(_topic(), b"x", qos=1)
+        await _wait_until(lambda: len(seen) == 2)
+    assert seen == ["constructor", "later"]
+
+
+@pytest.mark.broker
+async def test_suppress_exceptions_keeps_the_connection():
+    """With Paho's suppress_exceptions, a raising callback is only logged."""
+    topic = _topic()
+    calls: list[bytes] = []
+
+    def on_message(c: Any, u: Any, msg: paho.MQTTMessage) -> None:
+        calls.append(msg.payload)
+        raise ValueError("from on_message")
+
+    async with AsyncioPahoClient() as client:
+        client.suppress_exceptions = True
+        client.on_message = on_message
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        sock = client.socket()
+        await client.asyncio_subscribe(topic, qos=1)
+        await client.asyncio_publish(topic, b"x", qos=1)
+        await _wait_until(lambda: bool(calls))
+        await asyncio.wait_for(client.asyncio_publish(topic, b"y", qos=1), 5)
+        assert client.socket() is sock
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "on_publish",
+        "on_subscribe",
+        "on_unsubscribe",
+        "on_disconnect",
+        "on_socket_register_write",
+        "on_socket_unregister_write",
+    ],
+)
+async def test_reading_a_callback_property_gives_the_clients_callback(name):
+    """Reading the property gives the client's callback, also after set or None."""
+    client = AsyncioPahoClient()
+    own = getattr(client, name)
+    assert callable(own)
+    setattr(client, name, lambda *args: None)
+    assert getattr(client, name) == own
+    setattr(client, name, None)
+    assert getattr(client, name) == own
+
+
+async def test_user_callback_that_raised_is_called_again():
+    """A user callback that raised is called the next time too."""
+    calls: list[int] = []
+
+    def on_subscribe(*args: Any) -> None:
+        calls.append(1)
+        raise ValueError("from on_subscribe")
+
+    client = AsyncioPahoClient()
+    client.on_subscribe = on_subscribe
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            client.on_subscribe(client, None, 1, (0,))
+    assert calls == [1, 1]
+
+
+@pytest.mark.parametrize("name", ["on_connect", "on_connect_fail"])
+async def test_asyncio_connect_refuses_a_sync_connect_callback(name):
+    """asyncio_connect needs on_connect for itself: listeners are used instead."""
+    async with AsyncioPahoClient() as client:
+        setattr(client, name, lambda *args: None)
+        with pytest.raises(RuntimeError, match="asyncio_listeners"):
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+
+
+async def _one_argument(arg: Any) -> None:
+    pass
+
+
+@pytest.mark.broker
+async def test_connect_listener_that_fails_when_called_leaves_the_connect(caplog):
+    """asyncio_connect returns, and the other on_connect listeners are called."""
+    called: list[str] = []
+
+    async def good(*args: Any) -> None:
+        called.append("good")
+
+    def plain(*args: Any) -> None:
+        called.append("plain")
+
+    logger = logging.getLogger("asyncio_paho.test")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    async with AsyncioPahoClient() as client:
+        client.enable_logger(logger)
+        client.asyncio_listeners.add_on_connect(plain)
+        client.asyncio_listeners.add_on_connect(good)
+        result = await asyncio.wait_for(client.asyncio_connect(MQTT_HOST, MQTT_PORT), 5)
+        assert result == paho.MQTT_ERR_SUCCESS
+        assert await asyncio.wait_for(client.asyncio_publish(_topic(), b"x", qos=1), 5)
+    assert called == ["plain", "good"]
+    assert "must return an awaitable" in caplog.text
+
+
+@pytest.mark.broker
+@pytest.mark.parametrize(
+    ("bad_listener", "logged"),
+    [(lambda *args: None, "must return an awaitable"), (_one_argument, "argument")],
+)
+@pytest.mark.parametrize("add", ["add_on_message", "message_callback_add"])
+async def test_listener_that_fails_when_called_is_logged_and_others_run(
+    caplog, add, bad_listener, logged
+):
+    """A listener that raises when called, or returns no awaitable, is logged.
+
+    The connection stays, and the other listeners are called. Before, the
+    error was raised in Paho's callback, which closed the connection.
+    """
+    topic = _topic()
+    received: list[str] = []
+
+    async def good(client: Any, userdata: Any, msg: paho.MQTTMessage) -> None:
+        received.append("async def")
+
+    async def wrapped(tag: str, client: Any, userdata: Any, msg: Any) -> None:
+        received.append(tag)
+
+    logger = logging.getLogger("asyncio_paho.test")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    async with AsyncioPahoClient() as client:
+        client.enable_logger(logger)
+        listeners = client.asyncio_listeners
+        callbacks = (
+            bad_listener,
+            good,
+            lambda *args: wrapped("lambda", *args),
+            # An awaitable that is not a coroutine.
+            lambda *args: asyncio.ensure_future(wrapped("task", *args)),
+        )
+        # One callback per filter, so filters that all match the topic.
+        filters = (topic, "asyncio-paho/test/+", f"{topic}/#", "asyncio-paho/#")
+        for sub, listener in zip(filters, callbacks):
+            if add == "message_callback_add":
+                listeners.message_callback_add(sub, listener)
+            else:
+                listeners.add_on_message(listener)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        sock = client.socket()
+        await client.asyncio_subscribe(topic, qos=1)
+        await client.asyncio_publish(topic, b"x", qos=1)
+        await _wait_until(lambda: len(received) == 3)
+        assert client.socket() is sock
+    assert sorted(received) == ["async def", "lambda", "task"]
+    assert logged in caplog.text
+
+
+@pytest.mark.broker
+async def test_removing_a_listener_twice_removes_one_registration():
+    """The handle that add_on_* returns removes its own registration only."""
+    calls: list[int] = []
+
+    async def on_publish(*args: Any) -> None:
+        calls.append(1)
+
+    async with AsyncioPahoClient() as client:
+        remove = client.asyncio_listeners.add_on_publish(on_publish)
+        client.asyncio_listeners.add_on_publish(on_publish)
+        remove()
+        remove()
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await client.asyncio_publish(_topic(), b"x", qos=1)
+    assert calls == [1]  # Exit waits for the listener tasks.
+
+
+@pytest.mark.broker
+@pytest.mark.parametrize(
+    "name", ["on_socket_register_write", "on_socket_unregister_write"]
+)
+async def test_subclass_that_hides_a_write_callback_gets_a_clear_error(
+    monkeypatch, name
+):
+    """As for the ack callbacks, a hidden write callback raises TypeError.
+
+    Before, the client never wrote, and nothing said why.
+    """
+    monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
+
+    def callback(self: Any, client: Any, userdata: Any, sock: Any) -> None:
+        pass
+
+    client_class = type("Client", (AsyncioPahoClient,), {name: callback})
+    async with client_class() as client:
+        with pytest.raises(TypeError, match=name):
+            await asyncio.wait_for(client.asyncio_connect(MQTT_HOST, MQTT_PORT), 3)
+        with pytest.raises(TypeError, match=name):
+            client.connect_async(MQTT_HOST, MQTT_PORT)
+
+
+# --- Event loop ---------------------------------------------------------------
+
+
+def test_client_without_a_running_loop_raises():
+    """Without loop=, the client needs a running event loop."""
+    with pytest.raises(RuntimeError):
+        AsyncioPahoClient()
+
+
+@pytest.mark.broker
+async def test_disconnect_from_another_thread_raises_and_keeps_the_connection():
+    """disconnect() from another thread than the loop's raises RuntimeError.
+
+    Before, it scheduled a task from the wrong thread, which never ran.
+    """
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        sock = client.socket()
+        loop = asyncio.get_running_loop()
+        with pytest.raises(RuntimeError, match="thread"):
+            await loop.run_in_executor(None, client.disconnect)
+        assert client.socket() is sock
+        assert await asyncio.wait_for(client.asyncio_publish(_topic(), b"x", qos=1), 5)
+
+
+@pytest.mark.broker
+def test_client_made_outside_the_loop_with_explicit_loop_works():
+    """With loop=, the client can be made before the loop runs."""
+    loop = asyncio.SelectorEventLoop()
+    try:
+        client = AsyncioPahoClient(loop=loop)
+
+        async def run() -> None:
+            async with client:
+                await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+                assert await client.asyncio_publish(_topic(), b"x", qos=1)
+
+        loop.run_until_complete(run())
+    finally:
+        loop.close()
