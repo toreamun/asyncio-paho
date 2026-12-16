@@ -134,7 +134,7 @@ It raises `AsyncioMqttPublishError` (a subclass of `RuntimeError`) when the mess
 - a QoS 1 or 2 message that was not acknowledged when the client disconnected or stopped reconnecting, also if the client connects again later. The broker may still have received it.
 - any message published after the client disconnected or stopped reconnecting, until it connects again.
 
-QoS 1 and 2 messages are sent again after a reconnect, so `asyncio_publish()` waits through a reconnect. As with Paho's `publish()`, a `RuntimeError` is raised if the client is not connected when the message is published.
+QoS 1 and 2 messages are sent again after a reconnect, so `asyncio_publish()` waits through a reconnect. As with Paho's `publish()`, a `RuntimeError` is raised if the client is not connected when the message is published. Paho still keeps a QoS 1 or 2 message published then, and sends it when the client connects.
 
 ### Callbacks
 

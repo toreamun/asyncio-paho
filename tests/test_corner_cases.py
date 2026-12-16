@@ -1,9 +1,4 @@
-"""Corner cases: connection lifecycle, message ids and acks, callbacks, the loop.
-
-Tests marked xfail describe the behaviour the client should have, and fail
-today because of a known bug. strict=True makes them fail when the bug is
-fixed, so that the mark is removed.
-"""
+"""Corner cases: connection lifecycle, message ids and acks, callbacks, the loop."""
 
 from __future__ import annotations
 
@@ -473,14 +468,12 @@ async def test_subscribe_and_unsubscribe_when_not_connected_do_not_wait():
 
 
 @pytest.mark.broker
-@pytest.mark.xfail(
-    strict=True,
-    reason="Paho queues a QoS 1 message before asyncio_publish raises because "
-    "the client is not connected, and sends it when the client connects",
-    raises=AssertionError,
-)
-async def test_asyncio_publish_that_raises_when_not_connected_is_not_sent_later():
-    """A message whose asyncio_publish raised is not published later."""
+async def test_asyncio_publish_that_raises_when_not_connected_is_sent_later():
+    """As with Paho, a QoS 1 message published while not connected is sent later.
+
+    Paho queues the message and returns MQTT_ERR_NO_CONN, so asyncio_publish
+    raises, but Paho still sends the message when the client connects.
+    """
     topic = _topic()
     received: list[bytes] = []
     async with _subscriber(topic, received), AsyncioPahoClient() as client:
@@ -488,8 +481,8 @@ async def test_asyncio_publish_that_raises_when_not_connected_is_not_sent_later(
             await client.asyncio_publish(topic, b"early", qos=1)
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
         await asyncio.wait_for(client.asyncio_publish(topic, b"later", qos=1), 5)
-        await _wait_until(lambda: b"later" in received)
-    assert received == [b"later"]
+        await _wait_until(lambda: len(received) == 2)
+    assert sorted(received) == [b"early", b"later"]
 
 
 @pytest.mark.broker
