@@ -1074,6 +1074,10 @@ class AsyncioPahoClient(paho.Client):
             easy_log(level, fmt, *args)
 
 
+async def _await(awaitable: Awaitable[Any]) -> Any:
+    return await awaitable
+
+
 class _EventType(Enum):
     ON_CONNECT = auto()
     ON_CONNECT_FAILED = auto()
@@ -1151,10 +1155,33 @@ class _Listeners:
 
         return unsubscribe
 
+    def _start_listener(
+        self, callback: Callable[..., Any], args: tuple[Any, ...], name: str
+    ) -> None:
+        # Called in Paho's callback. A listener that raises when called, or
+        # does not return an awaitable, is logged as a listener task that
+        # raises is: raised here, it would close the connection, and the
+        # listeners after it would not be called.
+        try:
+            awaitable = callback(*args)
+            if not inspect.isawaitable(awaitable):
+                raise TypeError(
+                    f"An async listener must return an awaitable, but {callback!r} "
+                    f"returned {awaitable!r}"
+                )
+        except Exception as ex:  # noqa: BLE001 - a failing listener must not stop others
+            self._log(
+                paho.MQTT_LOG_WARNING, "Exception raised by %s callback: %r", name, ex
+            )
+            return
+        if not asyncio.iscoroutine(awaitable):
+            awaitable = _await(awaitable)  # create_task() takes coroutines only.
+        self._start_task(awaitable, name)
+
     def _async_forwarder(self, event_type: _EventType, *args: Any) -> None:
         async_listeners = self._get_async_listeners(event_type)
         for listener in async_listeners:
-            self._start_task(listener(*args), event_type.name)
+            self._start_listener(listener, args, event_type.name)
 
     def add_on_connect(
         self,
@@ -1216,7 +1243,7 @@ class _Listeners:
         """Register an async message callback for a specific topic."""
 
         def forwarder(*args: Any) -> None:
-            self._start_task(callback(*args), "message_callback")
+            self._start_listener(callback, args, "message_callback")
 
         self._client.message_callback_add(sub, forwarder)
 

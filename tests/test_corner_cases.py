@@ -8,6 +8,7 @@ fixed, so that the mark is removed.
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -677,17 +678,84 @@ async def test_asyncio_connect_refuses_a_sync_connect_callback(name):
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="A listener that is not a coroutine function is accepted, and later "
-    "raises in Paho's callback, which closes the connection",
-    raises=pytest.fail.Exception,
+async def _one_argument(arg: Any) -> None:
+    pass
+
+
+@pytest.mark.broker
+async def test_connect_listener_that_fails_when_called_leaves_the_connect(caplog):
+    """asyncio_connect returns, and the other on_connect listeners are called."""
+    called: list[str] = []
+
+    async def good(*args: Any) -> None:
+        called.append("good")
+
+    def plain(*args: Any) -> None:
+        called.append("plain")
+
+    logger = logging.getLogger("asyncio_paho.test")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    async with AsyncioPahoClient() as client:
+        client.enable_logger(logger)
+        client.asyncio_listeners.add_on_connect(plain)
+        client.asyncio_listeners.add_on_connect(good)
+        result = await asyncio.wait_for(client.asyncio_connect(MQTT_HOST, MQTT_PORT), 5)
+        assert result == paho.MQTT_ERR_SUCCESS
+        assert await asyncio.wait_for(client.asyncio_publish(_topic(), b"x", qos=1), 5)
+    assert called == ["plain", "good"]
+    assert "must return an awaitable" in caplog.text
+
+
+@pytest.mark.broker
+@pytest.mark.parametrize(
+    ("bad_listener", "logged"),
+    [(lambda *args: None, "must return an awaitable"), (_one_argument, "argument")],
 )
-async def test_listener_that_is_not_a_coroutine_function_is_rejected():
-    """add_on_* raises TypeError for a plain function."""
-    client = AsyncioPahoClient()
-    with pytest.raises(TypeError):
-        client.asyncio_listeners.add_on_message(lambda c, u, msg: None)
+@pytest.mark.parametrize("add", ["add_on_message", "message_callback_add"])
+async def test_listener_that_fails_when_called_is_logged_and_others_run(
+    caplog, add, bad_listener, logged
+):
+    """A listener that raises when called, or returns no awaitable, is logged.
+
+    The connection stays, and the other listeners are called. Before, the
+    error was raised in Paho's callback, which closed the connection.
+    """
+    topic = _topic()
+    received: list[str] = []
+
+    async def good(client: Any, userdata: Any, msg: paho.MQTTMessage) -> None:
+        received.append("async def")
+
+    async def wrapped(tag: str, client: Any, userdata: Any, msg: Any) -> None:
+        received.append(tag)
+
+    logger = logging.getLogger("asyncio_paho.test")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    async with AsyncioPahoClient() as client:
+        client.enable_logger(logger)
+        listeners = client.asyncio_listeners
+        callbacks = (
+            bad_listener,
+            good,
+            lambda *args: wrapped("lambda", *args),
+            # An awaitable that is not a coroutine.
+            lambda *args: asyncio.ensure_future(wrapped("task", *args)),
+        )
+        # One callback per filter, so filters that all match the topic.
+        filters = (topic, "asyncio-paho/test/+", f"{topic}/#", "asyncio-paho/#")
+        for sub, listener in zip(filters, callbacks):
+            if add == "message_callback_add":
+                listeners.message_callback_add(sub, listener)
+            else:
+                listeners.add_on_message(listener)
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        sock = client.socket()
+        await client.asyncio_subscribe(topic, qos=1)
+        await client.asyncio_publish(topic, b"x", qos=1)
+        await _wait_until(lambda: len(received) == 3)
+        assert client.socket() is sock
+    assert sorted(received) == ["async def", "lambda", "task"]
+    assert logged in caplog.text
 
 
 @pytest.mark.broker
