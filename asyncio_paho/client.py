@@ -241,6 +241,13 @@ class AsyncioPahoClient(paho.Client):
         # A read of data held by the SSL layer is scheduled.
         self._read_scheduled = False
 
+        # When the socket was opened, and the reconnect delay used before it.
+        # See _keep_reconnect_delay_after_short_connection. _reconnect_delay is
+        # Paho's private field, which paho-mqtt-stubs does not have.
+        self._socket_opened_at = 0.0
+        self._last_reconnect_delay: int | None = None
+        self._reconnect_delay: int | None
+
     # typing_extensions.Self needs typing-extensions>=4, which paho-mqtt-stubs
     # does not allow (it requires typing-extensions<4).
     async def __aenter__(self) -> AsyncioPahoClient:  # noqa: PYI034
@@ -424,6 +431,9 @@ class AsyncioPahoClient(paho.Client):
             host, port, keepalive, bind_address, bind_port, clean_start, properties
         )
         self._start_delivering()
+
+        # A new connect, also from connect(), starts at the shortest delay.
+        self._reset_reconnect_delay()
 
         # Paho's connect() connects itself, after it calls connect_async().
         self._is_connect_async = not self._is_blocking_connect
@@ -799,6 +809,7 @@ class AsyncioPahoClient(paho.Client):
         super()._sock_close()  # type: ignore[misc]
 
     def _on_socket_opened(self, sock: socket.socket | Any) -> None:
+        self._socket_opened_at = self._event_loop.time()
         try:
             self._event_loop.add_reader(sock, self._on_socket_readable)
         except NotImplementedError as ex:
@@ -867,6 +878,7 @@ class AsyncioPahoClient(paho.Client):
             # that Paho finds lost, on_disconnect is not called, except when
             # the client disconnects: it then ends without a reconnect.
             if self._socket() is not None:
+                self._keep_reconnect_delay_after_short_connection()
                 self._sock_close()
                 if self._is_disconnecting and self._disconnects_reported == reported:
                     try:
@@ -879,6 +891,31 @@ class AsyncioPahoClient(paho.Client):
                             ex,
                         )
             raise
+
+    def reconnect_delay_set(self, min_delay: int = 1, max_delay: int = 120) -> None:
+        """Set the delays before reconnects. See Paho Client.
+
+        As Paho, the next reconnect waits min_delay.
+        """
+        super().reconnect_delay_set(min_delay, max_delay)
+        self._reset_reconnect_delay()
+
+    def _reset_reconnect_delay(self) -> None:
+        with self._reconnect_delay_mutex:  # type: ignore[attr-defined]
+            self._reconnect_delay = None
+            self._last_reconnect_delay = None
+
+    def _keep_reconnect_delay_after_short_connection(self) -> None:
+        # Paho starts the reconnect delay afresh when the broker accepts a
+        # connection. A callback that raises on each connection would then
+        # make the client reconnect at the shortest delay for ever. Let the
+        # delay grow instead when the connection lasted less than the longest
+        # delay. These are Paho's private fields, see _async_reconnect_wait.
+        with self._reconnect_delay_mutex:  # type: ignore[attr-defined]
+            max_delay: int = self._reconnect_max_delay  # type: ignore[attr-defined]
+            lasted = self._event_loop.time() - self._socket_opened_at
+            if self._last_reconnect_delay is not None and lasted < max_delay:
+                self._reconnect_delay = self._last_reconnect_delay
 
     def _on_socket_closing(self, sock: socket.socket | Any) -> None:
         # A loop without add_reader() has nothing registered to remove, and
@@ -1078,11 +1115,11 @@ class AsyncioPahoClient(paho.Client):
         with self._reconnect_delay_mutex:  # type: ignore[attr-defined]
             min_delay: int = self._reconnect_min_delay  # type: ignore[attr-defined]
             max_delay: int = self._reconnect_max_delay  # type: ignore[attr-defined]
-            self._reconnect_delay: int
             if self._reconnect_delay is None:
                 self._reconnect_delay = min_delay
             else:
                 self._reconnect_delay = min(self._reconnect_delay * 2, max_delay)
+            self._last_reconnect_delay = self._reconnect_delay
 
             target_time = now + self._reconnect_delay
 
