@@ -1258,7 +1258,7 @@ class _Listeners:
         self,
         callback: Callable[[paho.Client, Any, paho.MQTTMessage], Awaitable[None]],
     ) -> Callable[[], None]:
-        """Add on_connect_fail async listener."""
+        """Add on_message async listener."""
 
         def forwarder(*args: Any) -> None:
             self._async_forwarder(_EventType.ON_MESSAGE, *args)

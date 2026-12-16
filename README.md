@@ -28,11 +28,11 @@ pip install asyncio-paho
 
 ## Usage
 
-You should use Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) or extension [`asyncio_connect()`](#asyncio_connect) when connecting to avoid blocking. It is often usefull to configure subscriptions in on_connect callback to make sure all subscriptions is also setup on reconnect after connection loss.
+You should use Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) or extension [`asyncio_connect()`](#asyncio_connect) when connecting to avoid blocking. It is often useful to set up subscriptions in the on_connect callback, so that they are also set up again when the client reconnects after losing the connection.
 
 ### Drop-in replacement
 
-Remove all you calls to Paho looping like loop_forever() etc.
+Remove all your calls to Paho looping, like loop_forever().
 
 ```python
 client = AsyncioPahoClient()
@@ -41,7 +41,7 @@ client.connect_async("mqtt.eclipseprojects.io")
 # remove your current looping (loop_forever() etc)
 # do mqtt stuff
 
-client.Disconnect()
+client.disconnect()
 ```
 
 As in Paho, calling `reconnect()` from a Paho callback such as `on_disconnect` works, except when `on_socket_open` or `on_socket_close` is set: Paho then deadlocks, which with this client stops the whole event loop.
@@ -50,13 +50,13 @@ Like asyncio itself, the client is not thread-safe: use it from the event loop's
 
 ### Asynchronous Context Manager
 
-The client is an Asynchronous Context Manager and can be used with the Python with statement to atomatically disconnect and clean up.
+The client is an Asynchronous Context Manager and can be used with the Python with statement to automatically disconnect and clean up.
 
 ```python
 async with AsyncioPahoClient() as client:
     client.connect_async("mqtt.eclipseprojects.io")
 
-    # do mqtt stuff - client.Disconnect() is called when exiting context.
+    # do mqtt stuff - client.disconnect() is called when exiting context.
 ```
 
 When exiting the context, the client disconnects and waits until queued packets and the DISCONNECT are sent and the connection is closed. `disconnect()` closes the connection itself if this takes more than 5 seconds, for example when the broker has stopped reading. Exit also waits for async listeners still handling events received before the disconnect. Exit waits as long as they run: a listener that never returns makes exit wait for ever. QoS 1 and 2 messages beyond Paho's limit of messages in flight (`max_inflight_messages_set()`, 20 by default) are not sent before the disconnect; `asyncio_publish()` raises `AsyncioMqttPublishError` for them. Exit the context, or call `disconnect()`, before the event loop is closed: after that, `disconnect()` raises `RuntimeError` and the socket is left open. A client that is neither exited nor disconnected stays connected, and keeps reconnecting, until the event loop stops: its network task keeps it alive. Its socket is then closed without a DISCONNECT, so the broker sends the will message, if one was set with `will_set()`.
@@ -82,7 +82,7 @@ The client has some additional async features (functions prefixed with `asyncio_
 
 ### asyncio_connect
 
-The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#connect) is blocking. Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) is not blocking, but returns before the connect is complete. Use `asyncio_connect()` to wait for connect to complete without blocking. This function also throws exception on connect failure: `AsyncioMqttConnectError` (or its subclass `AsyncioMqttAuthError`) when the broker refuses the connection, and also when the connection is not established because the client disconnects, or the connection is lost and the client does not reconnect. As with Paho, an `OSError` such as `ConnectionRefusedError` is raised when the connection cannot be opened. Note that Paho opens the TCP connection, and does the TLS handshake, with blocking calls: the event loop waits while they run, for up to the keepalive interval with TLS. Please note that `asyncio_connect()` cannot be used together with `on_connect` /`on_connect_fail` (use `asyncio_add_on_connect_listener` and `asyncio_add_on_connect_fail_listener` instead of `on_connect` and `on_connect_fail`). Setting them while `asyncio_connect()` waits makes it wait until the client disconnects. With `ignore_connect_error=True`, a refused connection is returned instead of raised, and the client keeps trying to connect, as Paho does, until `disconnect()` is called. Cancelling `asyncio_connect()`, for example with `asyncio.wait_for()`, does not stop the connect: call `disconnect()` to stop it.
+The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#connect) is blocking. Paho [`connect_async()`](https://github.com/eclipse/paho.mqtt.python#connect_async) is not blocking, but returns before the connect is complete. Use `asyncio_connect()` to wait for connect to complete without blocking. It also raises an exception when the connect fails: `AsyncioMqttConnectError` (or its subclass `AsyncioMqttAuthError`) when the broker refuses the connection, and also when the connection is not established because the client disconnects, or the connection is lost and the client does not reconnect. As with Paho, an `OSError` such as `ConnectionRefusedError` is raised when the connection cannot be opened. Note that Paho opens the TCP connection, and does the TLS handshake, with blocking calls: the event loop waits while they run, for up to the keepalive interval with TLS. Please note that `asyncio_connect()` cannot be used together with `on_connect` /`on_connect_fail` (use `asyncio_listeners.add_on_connect()` and `asyncio_listeners.add_on_connect_fail()` instead of `on_connect` and `on_connect_fail`). Setting them while `asyncio_connect()` waits makes it wait until the client disconnects. With `ignore_connect_error=True`, a refused connection is returned instead of raised, and the client keeps trying to connect, as Paho does, until `disconnect()` is called. Cancelling `asyncio_connect()`, for example with `asyncio.wait_for()`, does not stop the connect: call `disconnect()` to stop it.
 
 ```python
 async with AsyncioPahoClient() as client:
@@ -91,7 +91,7 @@ async with AsyncioPahoClient() as client:
 
 ### asyncio_subscribe
 
-The classic Paho [`connect()`](https://github.com/eclipse/paho.mqtt.python#subscribe) returns before the subscriptions is acknowledged by the broker, and [`on_subscribe`](https://github.com/eclipse/paho.mqtt.python#on_subscribe) / `asyncio_listeners.add_on_subscribe()` has to be uses to capture the acknowledge if needed. The async extension `asyncio_subscribe()` can be used to subscribe and wait for the acknowledge without blocking. It is often usefull to configure subscriptions when connecting to make sure subscriptions are reconfigured on reconnect (connection lost).
+The classic Paho [`subscribe()`](https://github.com/eclipse/paho.mqtt.python#subscribe) returns before the subscription is acknowledged by the broker, and [`on_subscribe`](https://github.com/eclipse/paho.mqtt.python#on_subscribe) / `asyncio_listeners.add_on_subscribe()` has to be used to capture the acknowledgement if needed. The async extension `asyncio_subscribe()` can be used to subscribe and wait for the acknowledgement without blocking. It is often useful to subscribe when connecting: `on_connect` is called on every connect, also after a reconnect, and subscribing there renews the subscriptions, which the broker forgets when the session is clean, as it is by default.
 
 ```python
 async def on_connect_async(client, userdata, flags_dict, result):
@@ -153,12 +153,12 @@ An exception raised by a callback that Paho calls while reading or writing is re
 | [on_publish](https://github.com/eclipse/paho.mqtt.python#on_publish)                     | asyncio_listeners.add_on_publish()       | a message that was to be sent using the publish() call has completed transmission to the broker |
 
 ```python
-async def on_connect_async(client, userdata, message) -> None:
+async def on_connect_async(client, userdata, flags_dict, result) -> None:
     client.subscribe("mytopic")
 
 
 async with AsyncioPahoClient() as client:
-    client.asyncio_add_on_connect_listener(on_connect_async)
+    client.asyncio_listeners.add_on_connect(on_connect_async)
     await client.asyncio_connect("mqtt.eclipseprojects.io")
 ```
 
@@ -175,12 +175,12 @@ async def callback(client: AsyncioPahoClient, userdata: Any, flags: dict[str, An
 MQTT v5 callback signature:
 
 ```python
-async def callback(client: AsyncioPahoClient, userdata: Any, flags: dict[str, reasonCode: ReasonCodes, properties: Properties])
+async def callback(client: AsyncioPahoClient, userdata: Any, flags: dict[str, Any], reasonCode: ReasonCodes, properties: Properties)
 ```
 
 #### asyncio_listeners.add_on_message()
 
-Add async on_connect event listener. Callback signature:
+Add async on_message event listener. Callback signature:
 
 ```python
 async def callback(client: AsyncioPahoClient, userdata: Any, msg: MQTTMessage)
