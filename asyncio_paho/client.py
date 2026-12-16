@@ -381,8 +381,8 @@ class AsyncioPahoClient(paho.Client):
     def _check_callback_not_hidden(self, name: str) -> None:
         """Raise if a subclass hides the client's callback property name.
 
-        Paho calls the subclass attribute instead, so the asyncio_* call would
-        never get its answer.
+        Paho calls the subclass attribute instead, so an asyncio_* call would
+        never get its answer, or the client would never write.
         """
         if (
             inspect.getattr_static(type(self), name)
@@ -390,7 +390,7 @@ class AsyncioPahoClient(paho.Client):
         ):
             raise TypeError(
                 f"{type(self).__name__} defines {name}, which hides the callback "
-                f"that answers asyncio_* calls. Set it as an attribute instead, "
+                f"that the client needs. Set it as an attribute instead, "
                 f"for example self.{name} = self.handler in __init__()."
             )
 
@@ -416,6 +416,8 @@ class AsyncioPahoClient(paho.Client):
         start.
         """
         self._check_event_loop_supported()
+        self._check_callback_not_hidden("on_socket_register_write")
+        self._check_callback_not_hidden("on_socket_unregister_write")
 
         # Paho checks the arguments first: change nothing if they are wrong.
         super().connect_async(

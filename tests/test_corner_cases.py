@@ -777,23 +777,27 @@ async def test_removing_a_listener_twice_removes_one_registration():
 
 
 @pytest.mark.broker
-@pytest.mark.xfail(
-    strict=True,
-    reason="A subclass method on_socket_register_write hides the client's "
-    "callback, so the client never writes, and nothing says why",
-    raises=(TimeoutError, asyncio.TimeoutError),
+@pytest.mark.parametrize(
+    "name", ["on_socket_register_write", "on_socket_unregister_write"]
 )
-async def test_subclass_that_hides_a_write_callback_gets_a_clear_error(monkeypatch):
-    """As for the ack callbacks, a hidden write callback raises TypeError."""
+async def test_subclass_that_hides_a_write_callback_gets_a_clear_error(
+    monkeypatch, name
+):
+    """As for the ack callbacks, a hidden write callback raises TypeError.
+
+    Before, the client never wrote, and nothing said why.
+    """
     monkeypatch.setattr(AsyncioPahoClient, "_DISCONNECT_TIMEOUT", 0.5)
 
-    class Client(AsyncioPahoClient):
-        def on_socket_register_write(self, client: Any, userdata: Any, sock: Any):
-            pass
+    def callback(self: Any, client: Any, userdata: Any, sock: Any) -> None:
+        pass
 
-    async with Client() as client:
-        with pytest.raises(TypeError):
+    client_class = type("Client", (AsyncioPahoClient,), {name: callback})
+    async with client_class() as client:
+        with pytest.raises(TypeError, match=name):
             await asyncio.wait_for(client.asyncio_connect(MQTT_HOST, MQTT_PORT), 3)
+        with pytest.raises(TypeError, match=name):
+            client.connect_async(MQTT_HOST, MQTT_PORT)
 
 
 # --- Event loop ---------------------------------------------------------------
