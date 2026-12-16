@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
+import sys
 
 import pytest
 
@@ -29,3 +31,14 @@ def _require_broker(request: pytest.FixtureRequest) -> None:
                 "'docker compose -f tests/mosquitto/compose.yaml up -d --wait'.",
                 pytrace=False,
             )
+
+
+if sys.platform == "win32":
+    # The client needs add_reader(), which the default event loop on Windows,
+    # ProactorEventLoop, does not have. Run the tests on SelectorEventLoop, as
+    # the README tells users to, except those that check the error that
+    # ProactorEventLoop gives. The hook is new in pytest-asyncio 1.4.
+    def pytest_asyncio_loop_factories(config, item):
+        if item.get_closest_marker("proactor_loop") is not None:
+            return {"proactor": asyncio.ProactorEventLoop}
+        return {"selector": asyncio.SelectorEventLoop}

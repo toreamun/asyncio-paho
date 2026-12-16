@@ -48,10 +48,12 @@ async def test_loop_without_add_reader_gives_clear_error(
 ) -> None:
     """asyncio_connect explains how to fix a loop without add_reader/add_writer.
 
-    On Windows the early ProactorEventLoop check in connect_async fails first,
-    so this test covers the add_reader path on other platforms only.
+    The test runs on SelectorEventLoop, also on Windows (see conftest.py), and
+    removes its add_reader/add_writer, so that the ProactorEventLoop check in
+    connect_async does not fail first.
     """
     loop = asyncio.get_running_loop()
+    assert isinstance(loop, asyncio.SelectorEventLoop)
     # Like ProactorEventLoop, which inherits all four from AbstractEventLoop.
     for name in ("add_reader", "add_writer", "remove_reader", "remove_writer"):
         monkeypatch.setattr(loop, name, _raise_not_implemented)
@@ -65,6 +67,7 @@ async def test_loop_without_add_reader_gives_clear_error(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="ProactorEventLoop is Windows only")
+@pytest.mark.proactor_loop
 async def test_windows_proactor_loop_asyncio_connect(tcp_server_port: int) -> None:
     """asyncio_connect on the default Windows loop gives a clear error."""
     async with AsyncioPahoClient() as client:
@@ -75,6 +78,7 @@ async def test_windows_proactor_loop_asyncio_connect(tcp_server_port: int) -> No
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="ProactorEventLoop is Windows only")
+@pytest.mark.proactor_loop
 async def test_windows_proactor_loop_connect_async(tcp_server_port: int) -> None:
     """connect_async on the default Windows loop fails at once, not in a task."""
     async with AsyncioPahoClient() as client:

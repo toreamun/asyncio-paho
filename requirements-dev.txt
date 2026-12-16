@@ -7,6 +7,9 @@
 # on Python 3.8).
 pytest>=8.3,<10
 pytest-asyncio>=0.24,<2
+# On Windows, tests/conftest.py picks the event loop with a hook that is new in
+# pytest-asyncio 1.4, so the tests need Python 3.10+ there.
+pytest-asyncio>=1.4; sys_platform == "win32"
 
 ruff==0.17.7
 
