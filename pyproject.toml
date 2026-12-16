@@ -1,0 +1,48 @@
+[build-system]
+# The lowest versions that also run on Python 3.8, which the package supports:
+# pip picks the newest that runs on the Python that builds it.
+requires = ["setuptools>=64", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asyncio_paho"
+dynamic = ["version"]
+description = "A Paho MQTT client supporting asyncio loop without additional setup."
+readme = "README.md"
+authors = [{ name = "Tore Amundsen", email = "tore@amundsen.org" }]
+requires-python = ">=3.8"
+dependencies = ["paho-mqtt~=1.6"]
+keywords = ["paho", "mqtt", "asyncio"]
+# The license is given as a classifier, not as an SPDX expression in license:
+# that needs setuptools 77, which does not run on Python 3.8.
+classifiers = [
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Natural Language :: English",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/toreamun/asyncio-paho"
+Issues = "https://github.com/toreamun/asyncio-paho/issues"
+
+[tool.setuptools]
+packages = ["asyncio_paho"]
+
+[tool.setuptools.package-data]
+asyncio_paho = ["py.typed"]
+
+# This table enables setuptools-scm; it has no settings. The version is the
+# latest git tag (e.g. 0.7.0), or a development version after it.
+[tool.setuptools_scm]

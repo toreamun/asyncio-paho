@@ -1,2 +1,2 @@
-# Runtime dependencies (the same as install_requires in setup.py).
+# Runtime dependencies (the same as dependencies in pyproject.toml).
 paho-mqtt~=1.6
