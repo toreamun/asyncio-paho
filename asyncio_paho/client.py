@@ -66,6 +66,13 @@ def _is_published(info: paho.MQTTMessageInfo) -> bool:
     return published
 
 
+def _check_topics_not_empty(topic: object) -> None:
+    # Paho sends a SUBSCRIBE or UNSUBSCRIBE without topics for an empty list,
+    # and the broker closes the connection.
+    if isinstance(topic, list) and not topic:
+        raise ValueError("No topic specified.")
+
+
 def _set_with_paho_setter(
     client: paho.Client,
     name: Literal[
@@ -666,8 +673,10 @@ class AsyncioPahoClient(paho.Client):
         Raises AsyncioMqttSubscribeError if the SUBACK will not arrive: when the
         connection was lost, the client disconnected or it stopped reconnecting.
         Returns (MQTT_ERR_NO_CONN, None) without waiting if not connected.
+        Raises ValueError for an empty list of topics.
         """
         self._check_callback_not_hidden("on_subscribe")
+        _check_topics_not_empty(topic)
         result: tuple[int, int] = super().subscribe(topic, qos, options, properties)
         if result[0] == paho.MQTT_ERR_NO_CONN:
             return result
@@ -684,9 +693,10 @@ class AsyncioPahoClient(paho.Client):
         Raises AsyncioMqttUnsubscribeError if the UNSUBACK will not arrive: when
         the connection was lost, the client disconnected or it stopped
         reconnecting. Returns (MQTT_ERR_NO_CONN, None) without waiting if not
-        connected.
+        connected. Raises ValueError for an empty list of topics.
         """
         self._check_callback_not_hidden("on_unsubscribe")
+        _check_topics_not_empty(topic)
         result: tuple[int, int] = super().unsubscribe(topic, properties)
         if result[0] == paho.MQTT_ERR_NO_CONN:
             return result

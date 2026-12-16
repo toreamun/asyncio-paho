@@ -492,12 +492,6 @@ async def test_asyncio_publish_that_raises_when_not_connected_is_not_sent_later(
 
 
 @pytest.mark.broker
-@pytest.mark.xfail(
-    strict=True,
-    reason="Paho sends a SUBSCRIBE or UNSUBSCRIBE without topics, and the broker "
-    "closes the connection",
-    raises=RuntimeError,  # AsyncioMqttSubscribeError or AsyncioMqttUnsubscribeError
-)
 @pytest.mark.parametrize("operation", ["subscribe", "unsubscribe"])
 async def test_empty_topic_list_raises_value_error(operation):
     """An empty topic list raises ValueError, and the connection stays."""
