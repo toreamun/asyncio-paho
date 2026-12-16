@@ -810,6 +810,22 @@ def test_client_without_a_running_loop_raises():
 
 
 @pytest.mark.broker
+async def test_disconnect_from_another_thread_raises_and_keeps_the_connection():
+    """disconnect() from another thread than the loop's raises RuntimeError.
+
+    Before, it scheduled a task from the wrong thread, which never ran.
+    """
+    async with AsyncioPahoClient() as client:
+        await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        sock = client.socket()
+        loop = asyncio.get_running_loop()
+        with pytest.raises(RuntimeError, match="thread"):
+            await loop.run_in_executor(None, client.disconnect)
+        assert client.socket() is sock
+        assert await asyncio.wait_for(client.asyncio_publish(_topic(), b"x", qos=1), 5)
+
+
+@pytest.mark.broker
 def test_client_made_outside_the_loop_with_explicit_loop_works():
     """With loop=, the client can be made before the loop runs."""
     loop = asyncio.SelectorEventLoop()

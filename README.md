@@ -46,6 +46,8 @@ client.Disconnect()
 
 As in Paho, calling `reconnect()` from a Paho callback such as `on_disconnect` works, except when `on_socket_open` or `on_socket_close` is set: Paho then deadlocks, which with this client stops the whole event loop.
 
+Like asyncio itself, the client is not thread-safe: use it from the event loop's thread. `disconnect()` raises `RuntimeError` when called from another thread while the event loop runs; use `loop.call_soon_threadsafe(client.disconnect)` there.
+
 ### Asynchronous Context Manager
 
 The client is an Asynchronous Context Manager and can be used with the Python with statement to atomatically disconnect and clean up.

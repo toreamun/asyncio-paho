@@ -479,6 +479,7 @@ class AsyncioPahoClient(paho.Client):
         Queued packets and DISCONNECT are sent, and the socket is closed after
         _DISCONNECT_TIMEOUT seconds if that takes longer.
         """
+        self._check_in_loop_thread("disconnect")
         reason = "the client disconnected"
         self._is_disconnecting = True
         self._stopped_reason = reason
@@ -488,6 +489,24 @@ class AsyncioPahoClient(paho.Client):
             # Also if a user callback raised in Paho.
             self._stop_after_disconnect(reason)
         return result
+
+    def _check_in_loop_thread(self, name: str) -> None:
+        """Raise if called from another thread while the event loop runs.
+
+        Like asyncio, the client is not thread-safe: from another thread, it
+        would schedule work that the event loop never runs.
+        """
+        if not self._event_loop.is_running():
+            return
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not self._event_loop:
+            raise RuntimeError(
+                f"{name}() must be called from the event loop's thread. From "
+                f"another thread, use loop.call_soon_threadsafe(client.{name})."
+            )
 
     def _stop_after_disconnect(self, reason: str) -> None:
         # The client stops connecting.
