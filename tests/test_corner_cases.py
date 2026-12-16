@@ -25,7 +25,7 @@ from asyncio_paho.client import (
 )
 
 from .broker_config import MQTT_HOST, MQTT_PORT
-from .helpers import _wait_until
+from .helpers import _mqtt_packet, _wait_until
 from .proxy import DroppingProxy
 
 
@@ -56,7 +56,8 @@ async def _fake_broker(
 ) -> AsyncIterator[int]:
     """Run a minimal MQTT broker on this loop, and yield its port.
 
-    answer(first byte, body) returns what the broker writes for a packet.
+    answer(first byte, body) returns what the broker writes for a packet, or
+    None to close the connection.
     """
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -73,7 +74,10 @@ async def _fake_broker(
                     if not byte & 128:
                         break
                 body = await reader.readexactly(length)
-                writer.write(answer(header[0], body))
+                reply = answer(header[0], body)
+                if reply is None:
+                    break
+                writer.write(reply)
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
@@ -161,6 +165,180 @@ async def test_ignore_connect_error_returns_the_refusal():
         )
         assert result == 5
         assert not client.is_connected()
+
+
+def _broker_that_sends_a_message(send_on_connect: Callable[[int], bool]):
+    """An answer for _fake_broker that accepts every connection.
+
+    It sends a message when send_on_connect(number of the connection) is true.
+    It sends back each QoS 0 message that the client publishes, except one on
+    the topic "close", for which it closes the connection. It acknowledges
+    each QoS 1 message.
+    """
+    connections = 0
+    message = _mqtt_packet(0x30, b"\x00\x01t" + b"payload")
+
+    def answer(first_byte: int, body: bytes) -> bytes | None:
+        nonlocal connections
+        if first_byte == 0x10:
+            connections += 1
+            sent = message if send_on_connect(connections) else b""
+            return b"\x20\x02\x00\x00" + sent
+        if first_byte & 0xF6 == 0x30:  # PUBLISH with QoS 0.
+            topic_end = 2 + int.from_bytes(body[:2], "big")
+            if body[2:topic_end] == b"close":
+                return None
+            return _mqtt_packet(first_byte, body)
+        if first_byte & 0xF6 == 0x32:  # PUBLISH with QoS 1: PUBACK.
+            topic_end = 2 + int.from_bytes(body[:2], "big")
+            return b"\x40\x02" + body[topic_end : topic_end + 2]
+        return b""
+
+    return answer
+
+
+async def _wait_for_delays(
+    client: AsyncioPahoClient,
+    delays: list[float | None],
+    count: int,
+    on_open: Callable[[AsyncioPahoClient], object] = lambda c: None,
+) -> None:
+    """Record the reconnect delay before each connection, until count connections.
+
+    The client sets the delay just before it reconnects. on_open(client) is
+    called after each delay is recorded.
+    """
+
+    def on_socket_open(c: AsyncioPahoClient, u: Any, sock: Any) -> None:
+        delays.append(c._reconnect_delay)
+        on_open(c)
+
+    client.on_socket_open = on_socket_open
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: None)  # The callback errors.
+    try:
+        await _wait_until(lambda: len(delays) >= count, timeout=30)
+    finally:
+        loop.set_exception_handler(None)
+
+
+def _raise(*args: object) -> None:
+    raise ValueError("from on_message")
+
+
+async def test_reconnect_delay_grows_while_a_callback_raises_on_each_connection():
+    """A callback that raises at once on each connection makes the wait grow.
+
+    Paho starts the reconnect delay afresh when the broker accepts a connection,
+    so without this the client would reconnect at the shortest delay for ever.
+    """
+    answer = _broker_that_sends_a_message(lambda n: True)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.1, 0.4)
+        client.on_message = _raise
+        delays: list[float | None] = []
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        await _wait_for_delays(client, delays, 5)
+    assert delays[:5] == [None, 0.1, 0.2, 0.4, 0.4]
+
+
+async def test_reconnect_delay_starts_again_after_disconnect():
+    """A grown reconnect delay does not carry over to the next connect."""
+    answer = _broker_that_sends_a_message(lambda n: True)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.1, 0.4)
+        client.on_message = _raise
+        delays: list[float | None] = []
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        await _wait_for_delays(client, delays, 4)
+        client.disconnect()
+        await _wait_until(lambda: client.socket() is None)
+        delays.clear()
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        await _wait_for_delays(client, delays, 3)
+    assert delays[:3] == [None, 0.1, 0.2]
+
+
+async def test_reconnect_delay_grows_with_a_blocking_connect():
+    """The delay also grows after connect(), which connects without the task."""
+    answer = _broker_that_sends_a_message(lambda n: True)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.1, 0.4)
+        client.on_message = _raise
+        delays: list[float | None] = [None]
+        client.connect("127.0.0.1", port)
+        await _wait_for_delays(client, delays, 4)
+    assert delays[:4] == [None, 0.1, 0.2, 0.4]
+
+
+async def test_reconnect_delay_grows_while_on_publish_raises():
+    """on_publish that raises for a QoS 1 message, sent again on each connection."""
+    answer = _broker_that_sends_a_message(lambda n: False)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.1, 0.4)
+        client.on_publish = _raise
+        delays: list[float | None] = []
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        client.publish("t", b"payload", qos=1)
+        await _wait_for_delays(client, delays, 4)
+    assert delays[:4] == [None, 0.1, 0.2, 0.4]
+
+
+async def test_reconnect_delay_set_starts_the_delay_afresh():
+    """reconnect_delay_set() during the errors starts the delay at min_delay."""
+    answer = _broker_that_sends_a_message(lambda n: True)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.1, 0.4)
+        client.on_message = _raise
+        delays: list[float | None] = []
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+
+        def on_open(c: AsyncioPahoClient) -> None:
+            if len(delays) == 4:
+                c.reconnect_delay_set(0.1, 0.4)
+
+        await _wait_for_delays(client, delays, 6, on_open)
+    assert delays[:6] == [None, 0.1, 0.2, 0.4, 0.1, 0.2]
+
+
+async def test_reconnect_delay_starts_again_after_a_lost_connection():
+    """A connection lost for another reason than a callback error waits min_delay."""
+    answer = _broker_that_sends_a_message(lambda n: n < 3)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.1, 0.4)
+        client.on_message = _raise
+        disconnects: list[int] = []
+        client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+        delays: list[float | None] = []
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        await _wait_for_delays(client, delays, 3)
+        await _wait_until(client.is_connected)
+        client.publish("close", b"")  # The broker closes the connection.
+        await _wait_for_delays(client, delays, 4)
+    assert delays[:4] == [None, 0.1, 0.2, 0.1]
+    assert disconnects[0] == paho.MQTT_ERR_CONN_LOST
+
+
+async def test_reconnect_delay_starts_again_after_a_long_connection():
+    """A callback error after a connection that lasted max_delay waits min_delay."""
+    answer = _broker_that_sends_a_message(lambda n: n < 3)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.1, 0.4)
+        client.on_message = _raise
+        delays: list[float | None] = []
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        await _wait_for_delays(client, delays, 3)
+        await asyncio.sleep(0.5)  # Longer than max_delay.
+        client.publish("t", b"payload")  # The broker sends it back.
+        await _wait_for_delays(client, delays, 4)
+    assert delays[:4] == [None, 0.1, 0.2, 0.1]
 
 
 @pytest.mark.broker
