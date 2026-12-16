@@ -3,17 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 from collections.abc import Callable
 
 import pytest
-
-# Tests that need no broker also run on Windows, where the default event loop,
-# ProactorEventLoop, has no add_reader(): the client rejects it.
-needs_add_reader = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="the default event loop on Windows has no add_reader()",
-)
 
 
 async def _wait_until(predicate: Callable[[], bool], timeout: float = 5) -> None:

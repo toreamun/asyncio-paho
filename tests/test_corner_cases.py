@@ -25,7 +25,7 @@ from asyncio_paho.client import (
 )
 
 from .broker_config import MQTT_HOST, MQTT_PORT
-from .helpers import _wait_until, needs_add_reader
+from .helpers import _wait_until
 from .proxy import DroppingProxy
 
 
@@ -101,7 +101,6 @@ async def _subscriber(topic: str, received: list[bytes]) -> AsyncIterator[None]:
 # --- Connection lifecycle ---------------------------------------------------
 
 
-@needs_add_reader
 async def test_failed_first_connect_async_is_not_retried_as_in_paho():
     """connect_async() to a port where nobody listens fails once.
 
@@ -120,7 +119,6 @@ async def test_failed_first_connect_async_is_not_retried_as_in_paho():
             await client.asyncio_publish(_topic(), b"x", qos=1)
 
 
-@needs_add_reader
 async def test_connect_to_unknown_host_raises_oserror():
     """A host name that does not resolve raises OSError, as the README says."""
     async with AsyncioPahoClient() as client:
@@ -128,7 +126,6 @@ async def test_connect_to_unknown_host_raises_oserror():
             await client.asyncio_connect("nonexistent.invalid", 1883)
 
 
-@needs_add_reader
 @pytest.mark.parametrize(
     ("result_code", "error"),
     [
@@ -152,7 +149,6 @@ async def test_connack_refusal_raises_by_result_code(result_code, error):
     assert excinfo.value.result_code == result_code
 
 
-@needs_add_reader
 async def test_ignore_connect_error_returns_the_refusal():
     """With ignore_connect_error, asyncio_connect returns the refusal code."""
 

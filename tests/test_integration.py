@@ -28,7 +28,7 @@ from asyncio_paho.client import (
 )
 
 from .broker_config import MQTT_HOST, MQTT_PORT, MQTT_PORT_AUTH
-from .helpers import _mqtt_packet, _wait_until, needs_add_reader
+from .helpers import _mqtt_packet, _wait_until
 from .proxy import DroppingProxy
 
 TOPIC = "asyncioclient"
@@ -347,7 +347,6 @@ async def test_user_socket_callbacks_after_reconnect():
     assert "close" in calls
 
 
-@needs_add_reader
 async def test_user_socket_callbacks_are_chained():
     """The client's write callbacks do their own work, then call the user's.
 
@@ -412,7 +411,6 @@ async def test_exit_waits_for_listener_tasks():
     assert handled == [b"payload"]
 
 
-@needs_add_reader
 async def test_failed_connect_leaves_no_unretrieved_task_exception():
     """A client dropped after a failed connect_async logs no task exception.
 
@@ -1084,7 +1082,6 @@ async def test_blocking_connect_opens_one_connection():
     assert len(opened) == 1
 
 
-@needs_add_reader
 @pytest.mark.asyncio
 async def test_failed_blocking_connect_does_not_retry_in_background():
     """A connect() that raises leaves no network loop task that connects."""
@@ -1420,7 +1417,6 @@ def _tls_context() -> ssl.SSLContext:
     return context
 
 
-@needs_add_reader
 async def test_tls_stream_does_not_starve_event_loop(tls_broker: Callable[..., int]):
     """A stream of messages over TLS lets the event loop run other tasks."""
     port = tls_broker(flood=50000)
@@ -1446,7 +1442,6 @@ async def test_tls_stream_does_not_starve_event_loop(tls_broker: Callable[..., i
     assert largest_gap < 0.5
 
 
-@needs_add_reader
 async def test_tls_data_buffered_by_ssl_is_read(tls_broker: Callable[..., int]):
     """Packets that the SSL layer has read from the socket are handled at once.
 
