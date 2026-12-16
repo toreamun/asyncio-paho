@@ -369,6 +369,26 @@ async def test_reconnect_delay_starts_again_after_a_lost_connection():
     assert disconnects[0] == paho.MQTT_ERR_CONN_LOST
 
 
+async def test_reconnect_delay_grows_for_a_connection_shorter_than_its_delay():
+    """A connection longer than min_delay but shorter than the delay before it.
+
+    The client was down for longer than it was up, so the delay grows on.
+    """
+    answer = _broker_that_sends_a_message(lambda n: n < 4)
+    async with _fake_broker(answer) as port, AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0.3, 2.4)
+        client.on_message = _raise
+        delays: list[float | None] = []
+        client.on_socket_open = lambda c, u, sock: delays.append(None)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        await _wait_for_delays(client, delays, 4)
+        await _wait_until(client.is_connected)
+        await asyncio.sleep(0.7)  # Longer than min_delay, shorter than 1.2.
+        client.publish("t", b"payload")  # The broker sends it back.
+        await _wait_for_delays(client, delays, 5)
+    assert delays[:5] == [None, 0.3, 0.6, 1.2, 2.4]
+
+
 async def test_reconnect_delay_stays_short_for_a_callback_error_now_and_then():
     """A message the callback cannot handle now and then does not grow the delay.
 
