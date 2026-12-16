@@ -1087,6 +1087,15 @@ class _EventType(Enum):
     ON_PUBLISH = auto()
 
 
+class _Registration:
+    """One registration of an async listener. Compared by identity."""
+
+    __slots__ = ("callback",)
+
+    def __init__(self, callback: Callable[..., Awaitable[None]]) -> None:
+        self.callback = callback
+
+
 class _Listeners:
     def __init__(
         self,
@@ -1096,7 +1105,7 @@ class _Listeners:
     ) -> None:
         self._client = client
         self._event_loop = loop
-        self._async_listeners: dict[_EventType, list[Any]] = {}
+        self._async_listeners: dict[_EventType, list[_Registration]] = {}
         self._log = log
 
         # Keep references to running listener tasks. The event loop only keeps
@@ -1134,7 +1143,7 @@ class _Listeners:
                 ex,
             )
 
-    def _get_async_listeners(self, event_type: _EventType) -> list[Any]:
+    def _get_async_listeners(self, event_type: _EventType) -> list[_Registration]:
         return self._async_listeners.setdefault(event_type, [])
 
     def _add_async_listener(
@@ -1144,14 +1153,18 @@ class _Listeners:
         is_high_pri: bool = False,
     ) -> Callable[[], None]:
         listeners = self._get_async_listeners(event_type)
+
+        # Its own entry, also when the same callback is added twice, so that
+        # the handle removes this registration only, and only once.
+        registration = _Registration(callback)
         if is_high_pri:
-            listeners.insert(0, callback)
+            listeners.insert(0, registration)
         else:
-            listeners.append(callback)
+            listeners.append(registration)
 
         def unsubscribe() -> None:
-            if callback in listeners:
-                listeners.remove(callback)
+            with contextlib.suppress(ValueError):  # Removed before.
+                listeners.remove(registration)
 
         return unsubscribe
 
@@ -1180,8 +1193,8 @@ class _Listeners:
 
     def _async_forwarder(self, event_type: _EventType, *args: Any) -> None:
         async_listeners = self._get_async_listeners(event_type)
-        for listener in async_listeners:
-            self._start_listener(listener, args, event_type.name)
+        for registration in async_listeners:
+            self._start_listener(registration.callback, args, event_type.name)
 
     def add_on_connect(
         self,

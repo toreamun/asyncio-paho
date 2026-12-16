@@ -759,12 +759,6 @@ async def test_listener_that_fails_when_called_is_logged_and_others_run(
 
 
 @pytest.mark.broker
-@pytest.mark.xfail(
-    strict=True,
-    reason="The handle removes the listener by value, so a second call removes "
-    "another registration of the same function",
-    raises=AssertionError,
-)
 async def test_removing_a_listener_twice_removes_one_registration():
     """The handle that add_on_* returns removes its own registration only."""
     calls: list[int] = []
