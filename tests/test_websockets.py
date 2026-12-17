@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import socket
 from typing import Any
 
 import paho.mqtt.client as paho
@@ -95,6 +96,52 @@ async def test_many_and_large_messages_over_websockets():
             )
         await _wait_until(lambda: len(received) == len(payloads), timeout=10)
     assert received == payloads
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_exit_over_websockets_sends_queued_messages_and_closes_socket():
+    """Exit waits until queued messages and DISCONNECT are sent."""
+    topic = _topic()
+
+    async with AsyncioPahoClient() as subscriber:
+        received = _collect_messages(subscriber)
+        await subscriber.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await subscriber.asyncio_subscribe(topic, qos=1)
+
+        async with _websocket_client() as client:
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT_WS)
+
+            # The messages come back, so that data the client has not read
+            # waits when it closes the socket.
+            await client.asyncio_subscribe(topic, qos=0)
+
+            # Fewer than Paho's limit of 20 QoS 1 messages in flight.
+            for i in range(15):
+                client.publish(topic, str(i).encode() + b"x" * 20000, qos=1)
+            sock = client.socket()
+        assert sock.fileno() == -1, "the socket was not closed"
+        assert client.socket() is None
+
+        await _wait_until(lambda: len(received) == 15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_websocket_socket_gets_the_send_buffer_of_a_tcp_socket():
+    """The socket under websockets gets the small send buffer a TCP socket gets.
+
+    Paho closes the socket as soon as it has written DISCONNECT, and data still
+    waiting in the buffer is lost if the socket is reset.
+    """
+    async with AsyncioPahoClient() as tcp_client, _websocket_client() as ws_client:
+        await tcp_client.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await ws_client.asyncio_connect(MQTT_HOST, MQTT_PORT_WS)
+        tcp_sock = tcp_client.socket()
+        ws_sock = ws_client.socket()._socket
+        tcp_size = tcp_sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        ws_size = ws_sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+    assert ws_size == tcp_size
 
 
 @pytest.mark.asyncio

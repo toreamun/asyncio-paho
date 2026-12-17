@@ -168,6 +168,10 @@ class AsyncioPahoClient(paho.Client):
     # sent, before it closes the socket.
     _DISCONNECT_TIMEOUT = 5.0
 
+    # The send buffer size the client asks the socket for (see
+    # _on_socket_opened). The system may give a somewhat larger buffer.
+    _SEND_BUFFER_SIZE = 2048
+
     def __init__(
         self,
         client_id: str = "",
@@ -840,10 +844,19 @@ class AsyncioPahoClient(paho.Client):
         except NotImplementedError as ex:
             raise NotImplementedError(EVENT_LOOP_NOT_SUPPORTED) from ex
 
-        # When transport="websockets", sock is WebsocketWrapper, which has no
-        # setsockopt().
-        if isinstance(sock, socket.socket):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
+        # A small send buffer keeps little data waiting in the socket. Paho
+        # closes the socket as soon as it has written DISCONNECT, and the data
+        # still waiting is lost if the socket is reset, as it is when data the
+        # client has not read waits. When transport="websockets", sock is
+        # Paho's WebsocketWrapper, which has no setsockopt(): set the buffer
+        # of the socket under it.
+        base_sock = (
+            sock if isinstance(sock, socket.socket) else getattr(sock, "_socket", None)
+        )
+        if isinstance(base_sock, socket.socket):
+            base_sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_SNDBUF, self._SEND_BUFFER_SIZE
+            )
         self._ensure_loop_misc_started()
 
     def _on_socket_readable(self) -> None:
