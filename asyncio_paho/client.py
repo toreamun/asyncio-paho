@@ -241,12 +241,14 @@ class AsyncioPahoClient(paho.Client):
         # A read of data held by the SSL layer is scheduled.
         self._read_scheduled = False
 
-        # When the socket was opened, the reconnect delay used before it if
-        # that reconnect followed a callback error, and whether the next one
-        # does. See _keep_reconnect_delay_after_short_connection.
+        # When the socket was opened; the reconnect delay before it (the
+        # shortest delay if no wait came before it); the same delay, kept only
+        # if that reconnect followed a callback error; and whether the next
+        # reconnect does. See _keep_reconnect_delay_after_short_connection.
         # _reconnect_delay is Paho's private field, which paho-mqtt-stubs does
         # not have.
         self._socket_opened_at = 0.0
+        self._delay_before_socket: float = 0.0
         self._last_reconnect_delay: int | None = None
         self._after_callback_error = False
         self._reconnect_delay: int | None
@@ -814,6 +816,13 @@ class AsyncioPahoClient(paho.Client):
 
     def _on_socket_opened(self, sock: socket.socket | Any) -> None:
         self._socket_opened_at = self._event_loop.time()
+        with self._reconnect_delay_mutex:  # type: ignore[attr-defined]
+            delay = self._reconnect_delay
+            self._delay_before_socket = (
+                self._reconnect_min_delay  # type: ignore[attr-defined]
+                if delay is None
+                else delay
+            )
         try:
             self._event_loop.add_reader(sock, self._on_socket_readable)
         except NotImplementedError as ex:
@@ -914,14 +923,14 @@ class AsyncioPahoClient(paho.Client):
         # Paho starts the reconnect delay afresh when the broker accepts a
         # connection. A callback that raises on each connection would then
         # make the client reconnect at the shortest delay for ever. Let the
-        # delay grow instead when the connection lasted less than the longest
-        # delay, and the reconnect before it also followed a callback error:
-        # not a delay that grew while the broker could not be reached. These
-        # are Paho's private fields, see _async_reconnect_wait.
+        # delay grow instead when the connection lasted less than the delay
+        # before it, so that the client was down for longer than it was up,
+        # and the reconnect before it also followed a callback error: not a
+        # delay that grew while the broker could not be reached. These are
+        # Paho's private fields, see _async_reconnect_wait.
         with self._reconnect_delay_mutex:  # type: ignore[attr-defined]
-            max_delay: int = self._reconnect_max_delay  # type: ignore[attr-defined]
             lasted = self._event_loop.time() - self._socket_opened_at
-            if lasted < max_delay:
+            if lasted < self._delay_before_socket:
                 self._after_callback_error = True
                 if self._last_reconnect_delay is not None:
                     self._reconnect_delay = self._last_reconnect_delay
