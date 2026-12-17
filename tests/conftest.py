@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from .broker_config import MQTT_HOST, MQTT_PORT, MQTT_PORT_AUTH
+from .broker_config import MQTT_HOST, MQTT_PORT, MQTT_PORT_AUTH, MQTT_PORT_WS
 
 
 def _port_open(host: str, port: int) -> bool:
@@ -24,7 +24,7 @@ def _require_broker(request: pytest.FixtureRequest) -> None:
     """Fail tests marked `broker` early and clearly when the broker is down."""
     if request.node.get_closest_marker("broker") is None:
         return
-    for port in (MQTT_PORT, MQTT_PORT_AUTH):
+    for port in (MQTT_PORT, MQTT_PORT_AUTH, MQTT_PORT_WS):
         if not _port_open(MQTT_HOST, port):
             pytest.fail(
                 f"No MQTT broker at {MQTT_HOST}:{port}. Start the test broker with "

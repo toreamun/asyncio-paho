@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Callable
 
 import pytest
+
+
+def _topic() -> str:
+    """A topic of its own for a test."""
+    return f"asyncio-paho/test/{uuid.uuid4()}"
 
 
 async def _wait_until(predicate: Callable[[], bool], timeout: float = 5) -> None:

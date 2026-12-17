@@ -1,7 +1,7 @@
 # Test broker for the test suite. Not for production use.
 #   Start:  docker compose -f tests/mosquitto/compose.yaml up -d --wait
 #   Remove: docker compose -f tests/mosquitto/compose.yaml down -v
-# Ports are kept away from 1883/1884 so that a local broker does not
+# Ports are kept away from 1883/1884/9001 so that a local broker does not
 # interfere with the tests.
 services:
   mosquitto:
@@ -9,6 +9,7 @@ services:
     ports:
       - "127.0.0.1:18830:1883"
       - "127.0.0.1:18831:1884"
+      - "127.0.0.1:18832:9001"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     # The password file is recreated at every start so that it gets the owner and

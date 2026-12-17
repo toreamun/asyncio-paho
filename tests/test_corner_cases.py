@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
-import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -25,12 +24,8 @@ from asyncio_paho.client import (
 )
 
 from .broker_config import MQTT_HOST, MQTT_PORT
-from .helpers import _mqtt_packet, _wait_until
+from .helpers import _mqtt_packet, _topic, _wait_until
 from .proxy import DroppingProxy
-
-
-def _topic() -> str:
-    return f"asyncio-paho/test/{uuid.uuid4()}"
 
 
 def _unused_port() -> int:
