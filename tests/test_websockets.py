@@ -70,6 +70,35 @@ async def test_publish_and_subscribe_over_websockets(protocol, qos):
 
 @pytest.mark.asyncio
 @pytest.mark.broker
+async def test_many_and_large_messages_over_websockets():
+    """A stream of messages of all frame sizes arrives whole and in order.
+
+    A websocket frame gives its length in 7 bits, or in 2 or 8 more bytes, and
+    the stream holds more messages than one read takes.
+    """
+    topic = _topic()
+    payloads = [f"{i}".encode() for i in range(300)]
+    payloads[100] = b"m" * 1000  # Length in 2 bytes.
+    payloads[200] = b"l" * 300000  # Length in 8 bytes.
+
+    async with _websocket_client() as subscriber:
+        received = _collect_messages(subscriber)
+        await subscriber.asyncio_connect(MQTT_HOST, MQTT_PORT_WS)
+        await subscriber.asyncio_subscribe(topic, qos=1)
+        async with _websocket_client() as publisher:
+            await publisher.asyncio_connect(MQTT_HOST, MQTT_PORT_WS)
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(publisher.asyncio_publish(topic, p, qos=1) for p in payloads)
+                ),
+                10,
+            )
+        await _wait_until(lambda: len(received) == len(payloads), timeout=10)
+    assert received == payloads
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
 async def test_reconnect_over_websockets_after_lost_connection():
     """The client reconnects over websockets and subscribes again."""
     topic = _topic()
@@ -96,6 +125,44 @@ async def test_reconnect_over_websockets_after_lost_connection():
             await _wait_until(lambda: received == [b"after reconnect"])
     finally:
         proxy.close()
+    assert connects == [0, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+async def test_qos1_publishes_over_websockets_survive_reconnect():
+    """QoS 1 messages in flight when the connection drops are sent again."""
+    proxy = ThreadedProxy(MQTT_HOST, MQTT_PORT_WS)
+    connects: list[int] = []
+
+    async def on_connect(_client: Any, _userdata: Any, _flags: Any, rc: int) -> None:
+        connects.append(rc)
+
+    try:
+        proxy.start()
+        async with _websocket_client() as client:
+            client.reconnect_delay_set(0, 1)
+            client.asyncio_listeners.add_on_connect(on_connect)
+            await client.asyncio_connect(proxy.host, proxy.port)
+            tasks = [
+                asyncio.create_task(
+                    client.asyncio_publish(_topic(), b"x" * 50000, qos=1)
+                )
+                for _ in range(100)
+            ]
+
+            # The client writes from the event loop, so the publishes are still
+            # queued when the connection drops.
+            await asyncio.sleep(0)
+            proxy.drop()
+            done, pending = await asyncio.wait(tasks, timeout=15)
+            for task in pending:
+                task.cancel()
+    finally:
+        proxy.close()
+
+    assert not pending, f"{len(pending)} publishes did not complete"
+    assert [task.exception() for task in done if task.exception()] == []
     assert connects == [0, 0]
 
 
@@ -148,3 +215,54 @@ async def test_reconnect_over_websockets_retries_after_failed_handshake():
         proxy.close()
     assert connects == [0, 0]
     gc.collect()
+
+
+class _SendsPartOnce:
+    """A socket whose first large send() writes only half of the data."""
+
+    def __init__(self, sock: Any) -> None:
+        self._sock = sock
+        self.sent_part = False
+
+    def send(self, data: bytes) -> int:
+        if not self.sent_part and len(data) > 1000:
+            self.sent_part = True
+            return int(self._sock.send(data[: len(data) // 2]))
+        return int(self._sock.send(data))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.broker
+@pytest.mark.parametrize("qos", [0, 1])
+async def test_messages_after_a_partly_written_websocket_frame_are_sent(qos):
+    """A frame the socket takes only part of is finished before the next one.
+
+    A socket takes part of the data when its buffer is nearly full.
+    """
+    topic = _topic()
+
+    # Of the same length, so that the next message is counted as written when
+    # the rest of the first frame is, and is lost without an error.
+    payloads = [b"a" * 5000, b"b" * 5000]
+
+    async with AsyncioPahoClient() as subscriber:
+        received = _collect_messages(subscriber)
+        await subscriber.asyncio_connect(MQTT_HOST, MQTT_PORT)
+        await subscriber.asyncio_subscribe(topic, qos=1)
+
+        async with _websocket_client() as client:
+            await client.asyncio_connect(MQTT_HOST, MQTT_PORT_WS)
+            sock = client.socket()
+            sock._socket = _SendsPartOnce(sock._socket)
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(client.asyncio_publish(topic, p, qos=qos) for p in payloads)
+                ),
+                5,
+            )
+            assert sock._socket.sent_part
+            await _wait_until(lambda: len(received) == 2)
+    assert received == payloads

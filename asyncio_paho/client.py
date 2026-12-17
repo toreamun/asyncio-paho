@@ -806,6 +806,18 @@ class AsyncioPahoClient(paho.Client):
         # Paho's socket(), which paho-mqtt-stubs leaves untyped.
         return self.socket()  # type: ignore[no-untyped-call]
 
+    def _sock_send(self, buf: bytes) -> int:
+        # When the socket takes only part of a websocket frame, Paho's
+        # WebsocketWrapper keeps the rest and returns 0. Paho then drops the
+        # packet from its queue, and counts the next packet as written when
+        # the rest of the frame is. For BlockingIOError, Paho keeps the packet,
+        # and sends the same data again, which writes the rest of the frame.
+        sent: int = super()._sock_send(buf)  # type: ignore[misc]
+        if sent == 0 and len(buf) > 0:
+            self._call_socket_register_write()  # type: ignore[attr-defined]
+            raise BlockingIOError
+        return sent
+
     def _sock_close(self) -> None:
         # Paho closes the socket here, and only here, after it calls
         # on_socket_unregister_write and on_socket_close.
