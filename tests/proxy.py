@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Coroutine
+from typing import Any
+
+# The proxies listen on this address.
+PROXY_HOST = "127.0.0.1"
 
 
 class DroppingProxy:
     """Forward connections to a target, and drop them on request."""
 
     def __init__(self, target_host: str, target_port: int) -> None:
-        self._target = (target_host, target_port)
+        # Where new connections are forwarded.
+        self.target = (target_host, target_port)
         self._server: asyncio.AbstractServer | None = None
         self._writers: list[asyncio.StreamWriter] = []
         self._handlers: set[asyncio.Task[None]] = set()
+        self.host = PROXY_HOST
         self.port = 0
 
         # While true, data from the target is discarded, as if it never answered.
@@ -22,7 +30,7 @@ class DroppingProxy:
         self.stop_reading_from_client = False
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self._server = await asyncio.start_server(self._handle, self.host, 0)
         self.port = self._server.sockets[0].getsockname()[1]
 
     async def close(self) -> None:
@@ -53,7 +61,7 @@ class DroppingProxy:
         task.add_done_callback(self._handlers.discard)
         self._writers.append(client_writer)
         try:
-            target_reader, target_writer = await asyncio.open_connection(*self._target)
+            target_reader, target_writer = await asyncio.open_connection(*self.target)
         except OSError:
             client_writer.transport.abort()
             return
@@ -84,3 +92,49 @@ class DroppingProxy:
             pass
         finally:
             writer.close()
+
+
+class ThreadedProxy:
+    """A DroppingProxy that runs on its own event loop in a thread.
+
+    Needed when the client blocks the test's event loop while it waits for an
+    answer through the proxy, as Paho does in the websocket handshake.
+    """
+
+    def __init__(self, target_host: str, target_port: int) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self._proxy = DroppingProxy(target_host, target_port)
+        self.host = PROXY_HOST
+        self.port = 0
+
+    def _call(self, coro: Coroutine[Any, Any, None]) -> None:
+        asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=10)
+
+    def start(self) -> None:
+        self._thread.start()
+        self._call(self._proxy.start())
+        self.port = self._proxy.port
+
+    def set_target(self, target_host: str, target_port: int) -> None:
+        """Schedule new connections to be forwarded to another target."""
+        self._loop.call_soon_threadsafe(
+            setattr, self._proxy, "target", (target_host, target_port)
+        )
+
+    def drop(self) -> None:
+        """Schedule all current connections to be aborted, on both sides."""
+        self._loop.call_soon_threadsafe(self._proxy.drop)
+
+    def close(self) -> None:
+        try:
+            if self._thread.is_alive():
+                self._call(self._proxy.close())
+        finally:
+            if self._thread.is_alive():
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._thread.join(timeout=10)
+
+            # A loop that still runs cannot be closed.
+            if not self._thread.is_alive():
+                self._loop.close()
