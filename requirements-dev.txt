@@ -2,20 +2,10 @@
 -r requirements.txt
 -e .
 
-# pytest 9 and pytest-asyncio 1.x need Python 3.10+. pip picks the newest
-# version that supports the running Python (pytest 8.3 / pytest-asyncio 0.24
-# on Python 3.8).
-pytest>=8.3,<10
-pytest-asyncio>=0.24,<2
-# On Windows, tests/conftest.py picks the event loop with a hook that is new in
-# pytest-asyncio 1.4, so the tests need Python 3.10+ there.
-pytest-asyncio>=1.4; sys_platform == "win32"
+pytest>=9,<10
+# tests/conftest.py picks the event loop on Windows with a hook that is new in
+# pytest-asyncio 1.4.
+pytest-asyncio>=1.4,<2
 
 ruff==0.17.7
-
-# Type checking runs in its own environment, because paho-mqtt-stubs requires
-# typing-extensions<4, which modern mypy and pytest-asyncio cannot run with.
-# The stubs are installed without their dependencies:
-#   pip install mypy paho-mqtt~=1.6
-#   pip install --no-deps paho-mqtt-stubs==0.1.0
-#   mypy --strict asyncio_paho
+mypy==2.4.1

@@ -17,6 +17,9 @@ from typing import Any
 
 import paho.mqtt.client as paho
 import pytest
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.properties import Properties
+from paho.mqtt.reasoncodes import ReasonCode
 
 from asyncio_paho import AsyncioPahoClient
 from asyncio_paho.client import (
@@ -47,7 +50,7 @@ async def test_connect_publish_subscribe(caplog):
     test_topic = f"{TOPIC}/{uuid.uuid4()}"
 
     def on_connect(
-        client: paho.Client, userdata: Any, flags_dict: dict[str, Any], result: int
+        client: paho.Client, userdata: Any, flags_dict: Any, result: Any, _props: Any
     ) -> None:
         nonlocal subscribe_result
         subscribe_result = client.subscribe(test_topic)
@@ -63,7 +66,7 @@ async def test_connect_publish_subscribe(caplog):
         print("Connect failed")
 
     def on_subscribe(
-        client: paho.Client, userdata: Any, mid: int, granted_qos: tuple[int, ...]
+        client: paho.Client, userdata: Any, mid: int, granted_qos: Any, _props: Any
     ) -> None:
         print("Subscription done.")
 
@@ -123,7 +126,8 @@ async def test_async_connect_publish_subscribe(caplog, protocol, qos):
         client: AsyncioPahoClient,
         userdata: Any,
         flags_dict: dict[str, Any],
-        result: int,
+        result: Any,
+        _props: Any,
     ) -> None:
         await on_connect()
 
@@ -131,7 +135,7 @@ async def test_async_connect_publish_subscribe(caplog, protocol, qos):
         client: AsyncioPahoClient,
         userdata: Any,
         flags: dict[str, Any],
-        reason_code: paho.ReasonCodes,
+        reason_code: paho.ReasonCode,
         properties: paho.Properties,
     ) -> None:
         await on_connect()
@@ -231,8 +235,8 @@ async def test_connect_not_authorised(protocol):
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT_AUTH)
 
     # Bad username or password, or not authorised. Mosquitto answers the latter.
-    auth_codes = {4, 5} if protocol == paho.MQTTv311 else {134, 135}
-    assert excinfo.value.result_code in auth_codes
+    # Paho gives the MQTT 5 reason codes also for MQTT 3.1.1.
+    assert excinfo.value.result_code in {134, 135}
     assert isinstance(excinfo.value.result_code, int)
     assert "auth" in str(excinfo.value).lower()
 
@@ -705,11 +709,13 @@ async def test_exit_closes_socket_when_broker_stops_reading(monkeypatch, caplog)
     proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
     await proxy.start()
     logs: list[str] = []
-    disconnects: list[int] = []
+    disconnects: list[ReasonCode] = []
     try:
         async with AsyncioPahoClient() as client:
             client.on_log = lambda _c, _u, _level, buf: logs.append(buf)
-            client.on_disconnect = lambda _c, _u, rc: disconnects.append(rc)
+            client.on_disconnect = lambda _c, _u, _flags, rc, _props: (
+                disconnects.append(rc)
+            )
             await client.asyncio_connect("127.0.0.1", proxy.port)
             proxy.stop_reading_from_client = True
 
@@ -816,7 +822,7 @@ async def test_ack_received_just_before_socket_close_succeeds():
 
             # What Paho does when it reads a SUBACK and then loses the connection
             # in the same loop step.
-            client.on_subscribe(client, None, mid, (0,))
+            client.on_subscribe(client, None, mid, [], Properties(PacketTypes.SUBACK))
             client._sock_close()
             proxy.discard_from_target = False
             assert await asyncio.wait_for(task, 5) == (paho.MQTT_ERR_SUCCESS, mid)
@@ -883,8 +889,10 @@ def test_reconnect_from_on_disconnect_does_not_freeze_event_loop():
     """
 
     def set_callback(client: AsyncioPahoClient) -> None:
-        def on_disconnect(c: paho.Client, u: Any, rc: int) -> None:
-            if rc:
+        def on_disconnect(
+            c: paho.Client, u: Any, _flags: Any, rc: Any, _props: Any
+        ) -> None:
+            if rc.is_failure:
                 c.reconnect()
 
         client.on_disconnect = on_disconnect
@@ -919,7 +927,9 @@ async def test_exit_timeout_finishes_when_on_disconnect_raises(monkeypatch):
         await asyncio.sleep(1)
         listener_done = True
 
-    def on_disconnect(c: paho.Client, u: Any, rc: int) -> None:
+    def on_disconnect(
+        c: paho.Client, u: Any, _flags: Any, rc: Any, _props: Any
+    ) -> None:
         raise ValueError("from on_disconnect")
 
     try:
@@ -1101,9 +1111,9 @@ async def test_user_ack_callbacks_are_kept_with_asyncio_calls():
     topic = f"asyncio-paho/test/{uuid.uuid4()}"
     calls: list[str] = []
     async with AsyncioPahoClient() as client:
-        client.on_publish = lambda c, u, mid: calls.append("publish")
-        client.on_subscribe = lambda c, u, mid, qos: calls.append("subscribe")
-        client.on_unsubscribe = lambda c, u, mid: calls.append("unsubscribe")
+        client.on_publish = lambda c, u, mid, *_: calls.append("publish")
+        client.on_subscribe = lambda c, u, mid, qos, _props: calls.append("subscribe")
+        client.on_unsubscribe = lambda c, u, mid, *_: calls.append("unsubscribe")
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
         await client.asyncio_subscribe(topic)
         await client.asyncio_publish(topic, b"x", qos=1)
@@ -1142,8 +1152,8 @@ async def test_asyncio_calls_complete_when_user_sets_callbacks_meanwhile():
         publish = asyncio.create_task(client.asyncio_publish(topic, b"x", qos=1))
         subscribe = asyncio.create_task(client.asyncio_subscribe(topic))
         await asyncio.sleep(0)
-        client.on_publish = lambda c, u, mid: None
-        client.on_subscribe = lambda c, u, mid, qos: None
+        client.on_publish = lambda c, u, mid, *_: None
+        client.on_subscribe = lambda c, u, mid, qos, _props: None
         assert isinstance(await asyncio.wait_for(publish, 5), int)
         result = await asyncio.wait_for(subscribe, 5)
         assert result is not None
@@ -1162,12 +1172,12 @@ async def test_user_callback_that_calls_the_previous_one_works():
     topic = f"asyncio-paho/test/{uuid.uuid4()}"
     calls: list[str] = []
     async with AsyncioPahoClient() as client:
-        client.on_publish = lambda c, u, mid: calls.append("first")
+        client.on_publish = lambda c, u, mid, *_: calls.append("first")
         previous = client.on_publish
 
-        def wrapper(c: paho.Client, u: Any, mid: int) -> None:
+        def wrapper(c: paho.Client, u: Any, mid: int, *args: Any) -> None:
             calls.append("wrapper")
-            previous(c, u, mid)
+            previous(c, u, mid, *args)
 
         client.on_publish = wrapper
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
@@ -1187,9 +1197,9 @@ async def test_subclass_that_sets_ack_callbacks_in_init_works():
     class Client(AsyncioPahoClient):
         def __init__(self) -> None:
             super().__init__()
-            self.on_publish = lambda c, u, mid: calls.append("publish")
-            self.on_subscribe = lambda c, u, mid, qos: calls.append("subscribe")
-            self.on_unsubscribe = lambda c, u, mid: calls.append("unsubscribe")
+            self.on_publish = lambda c, u, mid, *_: calls.append("publish")
+            self.on_subscribe = lambda c, u, mid, qos, _props: calls.append("subscribe")
+            self.on_unsubscribe = lambda c, u, mid, *_: calls.append("unsubscribe")
 
     async with Client() as client:
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
@@ -1217,17 +1227,28 @@ async def test_asyncio_connect_again_on_connected_client_reconnects():
 
 @pytest.mark.asyncio
 @pytest.mark.broker
-async def test_connect_with_invalid_arguments_keeps_connection():
-    """connect() that rejects its arguments leaves a connected client as it was."""
+async def test_connect_with_invalid_arguments_closes_and_reconnects():
+    """As with Paho, a connect that rejects its host or port ends the connection.
+
+    Paho closes the socket before it checks them. The client then connects
+    again, as after a lost connection, here to the same broker.
+    """
+    opened: list[Any] = []
     async with AsyncioPahoClient() as client:
+        client.reconnect_delay_set(0, 1)
+        client.on_socket_open = lambda c, u, sock: opened.append(sock)
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
-        with pytest.raises(ValueError):
-            client.connect("", MQTT_PORT)
-        with pytest.raises(ValueError):
-            client.connect(MQTT_HOST, -1)
+        for connect, host, port in [
+            (client.connect, MQTT_HOST, -1),
+            (client.connect_async, MQTT_HOST, -1),
+            (client.connect, "", MQTT_PORT),
+        ]:
+            with pytest.raises(ValueError):
+                connect(host, port)
+            assert client.socket() is None
+            await _wait_until(client.is_connected, 10)
         await asyncio.wait_for(client.asyncio_publish("asyncio-paho/test", b"x", 1), 5)
-        assert client._loop_misc_task is not None
-        assert not client._loop_misc_task.done()
+    assert len(opened) == 4
 
 
 @pytest.mark.asyncio
@@ -1279,7 +1300,9 @@ async def test_exit_raises_the_body_exception_before_on_disconnect_exception(
     proxy = DroppingProxy(MQTT_HOST, MQTT_PORT)
     await proxy.start()
 
-    def on_disconnect(c: paho.Client, u: Any, rc: int) -> None:
+    def on_disconnect(
+        c: paho.Client, u: Any, _flags: Any, rc: Any, _props: Any
+    ) -> None:
         raise KeyError("from on_disconnect")
 
     try:
@@ -1475,13 +1498,13 @@ async def test_subclass_that_hides_an_ack_callback_gets_a_clear_error():
     calls: list[str] = []
 
     class Client(AsyncioPahoClient):
-        def on_publish(self, client: Any, userdata: Any, mid: int) -> None:
+        def on_publish(self, client: Any, userdata: Any, mid: int, *_: Any) -> None:
             calls.append("publish")
 
         on_subscribe = None
 
     class Unsubscriber(AsyncioPahoClient):
-        def on_unsubscribe(self, client: Any, userdata: Any, mid: int) -> None:
+        def on_unsubscribe(self, client: Any, userdata: Any, mid: int, *_: Any) -> None:
             pass
 
     async with Client() as client:
@@ -1570,7 +1593,7 @@ async def test_callback_exception_does_not_spin_and_client_recovers():
     loop.set_exception_handler(lambda _, context: loop_errors.append(context))
     calls = 0
     connects = 0
-    disconnects: list[int] = []
+    disconnects: list[ReasonCode] = []
 
     def on_message(c: Any, u: Any, msg: Any) -> None:
         nonlocal calls
@@ -1585,7 +1608,9 @@ async def test_callback_exception_does_not_spin_and_client_recovers():
         async with AsyncioPahoClient() as client:
             client.reconnect_delay_set(0, 1)
             client.on_message = on_message
-            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            client.on_disconnect = lambda c, u, _flags, rc, _props: disconnects.append(
+                rc
+            )
             client.asyncio_listeners.add_on_connect(on_connect_async)
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
             await client.asyncio_subscribe(topic)
@@ -1639,7 +1664,7 @@ async def test_on_disconnect_that_raises_is_called_once():
     loop.set_exception_handler(lambda _, context: loop_errors.append(context))
     calls: list[int] = []
 
-    def on_disconnect(c: Any, u: Any, rc: int) -> None:
+    def on_disconnect(c: Any, u: Any, _flags: Any, rc: Any, _props: Any) -> None:
         calls.append(rc)
         raise ValueError("from on_disconnect")
 
@@ -1667,7 +1692,7 @@ async def test_callback_that_disconnects_and_raises_calls_on_disconnect():
     topic = f"asyncio-paho/test/{uuid.uuid4()}"
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(lambda _, context: None)
-    disconnects: list[int] = []
+    disconnects: list[ReasonCode] = []
 
     def on_message(c: Any, u: Any, msg: Any) -> None:
         c.disconnect()
@@ -1675,7 +1700,9 @@ async def test_callback_that_disconnects_and_raises_calls_on_disconnect():
 
     try:
         async with AsyncioPahoClient() as client:
-            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            client.on_disconnect = lambda c, u, _flags, rc, _props: disconnects.append(
+                rc
+            )
             client.on_message = on_message
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
             await client.asyncio_subscribe(topic)
@@ -1696,15 +1723,17 @@ async def test_exception_while_writing_ends_the_connection():
     loop = asyncio.get_running_loop()
     loop_errors: list[dict[str, Any]] = []
     loop.set_exception_handler(lambda _, context: loop_errors.append(context))
-    disconnects: list[int] = []
+    disconnects: list[ReasonCode] = []
 
-    def on_publish(c: Any, u: Any, mid: int) -> None:
+    def on_publish(c: Any, u: Any, mid: int, *_: Any) -> None:
         raise ValueError("from on_publish")
 
     try:
         async with AsyncioPahoClient() as client:
             client.reconnect_delay_set(0, 1)
-            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            client.on_disconnect = lambda c, u, _flags, rc, _props: disconnects.append(
+                rc
+            )
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
             client.on_publish = on_publish
             with pytest.raises(AsyncioMqttPublishError):
@@ -1730,14 +1759,16 @@ async def test_callback_that_raises_while_disconnecting_calls_on_disconnect():
     topic = f"asyncio-paho/test/{uuid.uuid4()}"
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(lambda _, context: None)
-    disconnects: list[int] = []
+    disconnects: list[ReasonCode] = []
 
-    def on_publish(c: Any, u: Any, mid: int) -> None:
+    def on_publish(c: Any, u: Any, mid: int, *_: Any) -> None:
         raise ValueError("from on_publish")
 
     try:
         async with AsyncioPahoClient() as client:
-            client.on_disconnect = lambda c, u, rc: disconnects.append(rc)
+            client.on_disconnect = lambda c, u, _flags, rc, _props: disconnects.append(
+                rc
+            )
             await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
             client.on_publish = on_publish
             client.publish(topic, b"x", qos=0)
