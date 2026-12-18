@@ -9,6 +9,7 @@ from typing import Any
 
 import paho.mqtt.client as paho
 import pytest
+from paho.mqtt.reasoncodes import ReasonCode
 
 from asyncio_paho import AsyncioPahoClient
 
@@ -20,7 +21,7 @@ from .proxy import ThreadedProxy
 # proxy on the test's own event loop could not answer it: the tests that need a
 # proxy use one that runs in a thread.
 
-# Paho 1.6.1 does not close the socket when the websocket handshake fails, and
+# Paho does not close the socket when the websocket handshake fails, and
 # leaves it to the garbage collector. The tests that make the handshake fail
 # collect it themselves, while the warning is ignored.
 _IGNORE_HANDSHAKE_SOCKET = pytest.mark.filterwarnings(
@@ -150,9 +151,11 @@ async def test_reconnect_over_websockets_after_lost_connection():
     """The client reconnects over websockets and subscribes again."""
     topic = _topic()
     proxy = ThreadedProxy(MQTT_HOST, MQTT_PORT_WS)
-    connects: list[int] = []
+    connects: list[ReasonCode] = []
 
-    async def on_connect(client: Any, _userdata: Any, _flags: Any, rc: int) -> None:
+    async def on_connect(
+        client: Any, _userdata: Any, _flags: Any, rc: Any, _props: Any
+    ) -> None:
         await client.asyncio_subscribe(topic, qos=1)
         connects.append(rc)
 
@@ -180,9 +183,11 @@ async def test_reconnect_over_websockets_after_lost_connection():
 async def test_qos1_publishes_over_websockets_survive_reconnect():
     """QoS 1 messages in flight when the connection drops are sent again."""
     proxy = ThreadedProxy(MQTT_HOST, MQTT_PORT_WS)
-    connects: list[int] = []
+    connects: list[ReasonCode] = []
 
-    async def on_connect(_client: Any, _userdata: Any, _flags: Any, rc: int) -> None:
+    async def on_connect(
+        _client: Any, _userdata: Any, _flags: Any, rc: Any, _props: Any
+    ) -> None:
         connects.append(rc)
 
     try:
@@ -232,10 +237,12 @@ async def test_asyncio_connect_raises_when_websocket_handshake_fails():
 async def test_reconnect_over_websockets_retries_after_failed_handshake():
     """A failed websocket handshake on reconnect is retried, as a refused connect."""
     proxy = ThreadedProxy(MQTT_HOST, MQTT_PORT_WS)
-    connects: list[int] = []
+    connects: list[ReasonCode] = []
     connect_fails: list[None] = []
 
-    async def on_connect(_client: Any, _userdata: Any, _flags: Any, rc: int) -> None:
+    async def on_connect(
+        _client: Any, _userdata: Any, _flags: Any, rc: Any, _props: Any
+    ) -> None:
         connects.append(rc)
 
     async def on_connect_fail(_client: Any, _userdata: Any) -> None:

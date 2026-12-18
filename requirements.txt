@@ -1,2 +1,2 @@
 # Runtime dependencies (the same as dependencies in pyproject.toml).
-paho-mqtt~=1.6
+paho-mqtt>=2.2,<3

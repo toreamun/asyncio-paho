@@ -1,6 +1,6 @@
 [build-system]
-# The lowest versions that also run on Python 3.8, which the package supports:
-# pip picks the newest that runs on the Python that builds it.
+# The lowest versions that also run on Python 3.8, which the package supported
+# up to 0.7: pip picks the newest that runs on the Python that builds it.
 requires = ["setuptools>=64", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
@@ -10,11 +10,11 @@ dynamic = ["version"]
 description = "A Paho MQTT client supporting asyncio loop without additional setup."
 readme = "README.md"
 authors = [{ name = "Tore Amundsen", email = "tore@amundsen.org" }]
-requires-python = ">=3.8"
-dependencies = ["paho-mqtt~=1.6"]
+requires-python = ">=3.10"
+dependencies = ["paho-mqtt>=2.2,<3"]
 keywords = ["paho", "mqtt", "asyncio"]
 # The license is given as a classifier, not as an SPDX expression in license:
-# that needs setuptools 77, which does not run on Python 3.8.
+# that needs setuptools 77, which does not run on Python 3.8 (see build-system).
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -23,8 +23,6 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
