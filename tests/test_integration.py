@@ -114,7 +114,7 @@ async def test_async_connect_publish_subscribe(caplog, protocol, qos):
 
     async def on_connect() -> None:
         subscribe_result = await client.asyncio_subscribe(test_topic, qos=2)
-        assert subscribe_result[0] == paho.MQTT_ERR_SUCCESS
+        assert subscribe_result == ["Granted QoS 2"]
         print(
             f"Connected and subscribed to topic {test_topic} "
             f"with result {subscribe_result}"
@@ -236,9 +236,9 @@ async def test_connect_not_authorised(protocol):
 
     # Bad username or password, or not authorised. Mosquitto answers the latter.
     # Paho gives the MQTT 5 reason codes also for MQTT 3.1.1.
-    assert excinfo.value.result_code in {134, 135}
-    assert isinstance(excinfo.value.result_code, int)
-    assert "auth" in str(excinfo.value).lower()
+    assert excinfo.value.reason_code in ("Bad user name or password", "Not authorized")
+    assert isinstance(excinfo.value.reason_code, ReasonCode)
+    assert str(excinfo.value) == f"Connection refused: {excinfo.value.reason_code}"
 
 
 @pytest.mark.asyncio
@@ -276,9 +276,9 @@ async def test_asyncio_unsubscribe(capsys, protocol):
         await _wait_until(lambda: received == [b"before"])
 
         result = await client.asyncio_unsubscribe(test_topic)
-        assert result is not None
-        assert result[0] == paho.MQTT_ERR_SUCCESS
-        await _wait_until(lambda: unsubscribed_mids == [result[1]])
+        # An UNSUBACK has no reason codes in MQTT 3.1.1.
+        assert result == ([] if protocol == paho.MQTTv311 else ["Success"])
+        await _wait_until(lambda: len(unsubscribed_mids) == 1)
 
         await client.asyncio_publish(test_topic, "after", qos=1)
         await asyncio.sleep(0.5)  # Give a stray message time to arrive.
@@ -297,9 +297,7 @@ async def test_asyncio_unsubscribe_list_of_topics():
     async with AsyncioPahoClient() as client:
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
         await client.asyncio_subscribe([(topic, 0) for topic in topics])
-        result = await client.asyncio_unsubscribe(topics)
-        assert result is not None
-        assert result[0] == paho.MQTT_ERR_SUCCESS
+        assert await client.asyncio_unsubscribe(topics) == []
 
 
 @pytest.mark.asyncio
@@ -825,7 +823,7 @@ async def test_ack_received_just_before_socket_close_succeeds():
             client.on_subscribe(client, None, mid, [], Properties(PacketTypes.SUBACK))
             client._sock_close()
             proxy.discard_from_target = False
-            assert await asyncio.wait_for(task, 5) == (paho.MQTT_ERR_SUCCESS, mid)
+            assert await asyncio.wait_for(task, 5) == []
     finally:
         await proxy.close()
 
@@ -1155,9 +1153,7 @@ async def test_asyncio_calls_complete_when_user_sets_callbacks_meanwhile():
         client.on_publish = lambda c, u, mid, *_: None
         client.on_subscribe = lambda c, u, mid, qos, _props: None
         assert isinstance(await asyncio.wait_for(publish, 5), int)
-        result = await asyncio.wait_for(subscribe, 5)
-        assert result is not None
-        assert result[0] == paho.MQTT_ERR_SUCCESS
+        assert await asyncio.wait_for(subscribe, 5) == ["Granted QoS 0"]
 
 
 @pytest.mark.asyncio
@@ -1220,7 +1216,8 @@ async def test_asyncio_connect_again_on_connected_client_reconnects():
         client.on_socket_open = lambda c, u, sock: opened.append(sock)
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
         result = await asyncio.wait_for(client.asyncio_connect(MQTT_HOST, MQTT_PORT), 5)
-        assert result == paho.MQTT_ERR_SUCCESS
+        assert isinstance(result, ReasonCode)
+        assert result == "Success"
         await asyncio.wait_for(client.asyncio_publish("asyncio-paho/test", b"x", 1), 5)
     assert len(opened) == 2
 
