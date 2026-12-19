@@ -9,18 +9,9 @@ import itertools
 import socket
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine, Generator
 from enum import Enum, auto
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Coroutine,
-    Generator,
-    List,
-    Literal,
-    NoReturn,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 import paho.mqtt.client as paho
 from paho.mqtt import MQTTException, _packet
@@ -29,8 +20,10 @@ from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
 from paho.mqtt.subscribeoptions import SubscribeOptions
 
-TopicList = List[Union[str, int]]
 if TYPE_CHECKING:
+    # typing.Self is new in Python 3.11.
+    from typing_extensions import Self
+
     SocketCallback = Callable[[paho.Client, Any, Any], None]
 
 
@@ -284,8 +277,7 @@ class AsyncioPahoClient(paho.Client):
         if hasattr(self, "_sockpairW"):
             super().__del__()
 
-    # typing.Self is new in Python 3.11.
-    async def __aenter__(self) -> AsyncioPahoClient:  # noqa: PYI034
+    async def __aenter__(self) -> Self:
         """Enter contex."""
         return self
 

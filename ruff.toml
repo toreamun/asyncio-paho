@@ -1,5 +1,5 @@
 # Ruff configuration (linting and formatting).
-target-version = "py38"
+target-version = "py310"
 line-length = 88
 
 [lint]
