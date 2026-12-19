@@ -765,22 +765,64 @@ async def test_subscribe_and_unsubscribe_when_not_connected_raise():
 
 
 @pytest.mark.broker
-async def test_asyncio_publish_that_raises_when_not_connected_is_sent_later():
-    """As with Paho, a QoS 1 message published while not connected is sent later.
+@pytest.mark.parametrize("qos", [1, 2])
+async def test_publish_when_not_connected_waits_until_sent_after_connect(qos):
+    """A QoS 1 or 2 message published while not connected is sent later.
 
-    Paho queues the message and returns MQTT_ERR_NO_CONN, so asyncio_publish
-    raises, but Paho still sends the message when the client connects.
+    Paho queues it and sends it when the client connects: asyncio_publish
+    waits for its ack then, so that a caller does not send it twice.
     """
     topic = _topic()
     received: list[bytes] = []
     async with _subscriber(topic, received), AsyncioPahoClient() as client:
-        with pytest.raises(AsyncioMqttPublishError, match="not connected") as early:
-            await client.asyncio_publish(topic, b"early", qos=1)
-        assert early.value.reason_code is None
+        early = asyncio.create_task(client.asyncio_publish(topic, b"early", qos=qos))
+        await asyncio.sleep(0.1)
+        assert not early.done()
         await client.asyncio_connect(MQTT_HOST, MQTT_PORT)
-        await asyncio.wait_for(client.asyncio_publish(topic, b"later", qos=1), 5)
+        assert isinstance(await asyncio.wait_for(early, 5), int)
+        await asyncio.wait_for(client.asyncio_publish(topic, b"later", qos=qos), 5)
         await _wait_until(lambda: len(received) == 2)
-    assert sorted(received) == [b"early", b"later"]
+    assert received == [b"early", b"later"]
+
+
+async def test_publish_waiting_for_a_connect_fails_when_the_client_exits():
+    """The call fails, without a reason code, if the client never connects."""
+    client = AsyncioPahoClient()
+    async with client:
+        publish = asyncio.create_task(client.asyncio_publish("a/b", b"x", qos=1))
+        await asyncio.sleep(0.1)
+    with pytest.raises(AsyncioMqttPublishError) as excinfo:
+        await asyncio.wait_for(publish, 5)
+    assert excinfo.value.reason_code is None
+
+
+async def test_publish_after_a_failed_manual_reconnect_raises():
+    """A reconnect() that fails on a stopped client leaves it stopped.
+
+    Nothing tries again, so a QoS 1 message would wait for ever.
+    """
+    client = AsyncioPahoClient()
+    async with client:
+        async with _fake_broker(_acking_broker(paho.MQTTv311)) as port:
+            await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+            client.disconnect()
+            await _wait_until(lambda: client.socket() is None)
+        with pytest.raises(OSError):
+            client.reconnect()
+        with pytest.raises(AsyncioMqttPublishError, match="connection failed"):
+            await asyncio.wait_for(client.asyncio_publish("t", b"x", qos=1), 5)
+
+
+async def test_publish_after_a_failed_manual_reconnect_after_a_failed_connect():
+    """Also when the network task has ended after a failed first connect."""
+    async with AsyncioPahoClient(reconnect_on_failure=False) as client:
+        client.connect_async("127.0.0.1", _unused_port())
+        await _wait_until(lambda: client._stopped_reason is not None)
+        await _wait_until(lambda: bool(client._loop_misc_task.done()))
+        with pytest.raises(OSError):
+            client.reconnect()
+        with pytest.raises(AsyncioMqttPublishError, match="connection failed"):
+            await asyncio.wait_for(client.asyncio_publish("t", b"x", qos=1), 5)
 
 
 @pytest.mark.broker
@@ -821,27 +863,27 @@ async def test_empty_topic_list_raises_value_error(operation):
 
 def _acking_broker(
     protocol: int,
+    connack: int | None = 0,
     suback: list[int] | None = None,
     unsuback: list[int] | None = None,
     puback: int = 0,
-    pubrec: int = 0,
+    pubrec: int | None = 0,
     pubcomp: int | None = 0,
 ) -> Callable[[int, bytes], bytes]:
     """An answer for _fake_broker that acks with the given reason codes.
 
-    It accepts the connection. A SUBACK or UNSUBACK has the given codes, and
-    is not sent for None. A QoS 1 message gets a PUBACK with the code puback,
-    and a QoS 2 message a PUBREC with the code pubrec, and its PUBREL a
-    PUBCOMP with the code pubcomp (without a code for 0, none for None). The
-    codes are for MQTT 5 only.
+    The CONNACK has the code connack, a SUBACK or UNSUBACK the given codes, a
+    PUBACK the code puback, and a PUBREC the code pubrec. A PUBREL gets a
+    PUBCOMP with the code pubcomp, without a code for 0. None sends no ack.
+    The codes in PUBACK, PUBREC and PUBCOMP are for MQTT 5 only.
     """
     mqtt5 = protocol == paho.MQTTv5
     properties = b"\x00" if mqtt5 else b""
 
     def answer(first_byte: int, body: bytes) -> bytes:
         kind = first_byte & 0xF0
-        if kind == 0x10:  # CONNECT: CONNACK.
-            return b"\x20\x03\x00\x00\x00" if mqtt5 else b"\x20\x02\x00\x00"
+        if kind == 0x10 and connack is not None:  # CONNECT: CONNACK.
+            return _mqtt_packet(0x20, bytes([0, connack]) + properties)
         if kind == 0x80 and suback is not None:  # SUBSCRIBE: SUBACK.
             return _mqtt_packet(0x90, body[:2] + properties + bytes(suback))
         if kind == 0xA0 and unsuback is not None:  # UNSUBSCRIBE: UNSUBACK.
@@ -852,7 +894,7 @@ def _acking_broker(
             qos = (first_byte >> 1) & 3
             if qos == 1:
                 return _mqtt_packet(0x40, mid + bytes([puback]))
-            if qos == 2:
+            if qos == 2 and pubrec is not None:
                 return _mqtt_packet(0x50, mid + bytes([pubrec]))
         if kind == 0x60 and pubcomp is not None:  # PUBREL: PUBCOMP.
             return _mqtt_packet(0x70, body[:2] + (bytes([pubcomp]) if pubcomp else b""))
@@ -971,6 +1013,19 @@ async def test_refused_qos2_publish_raises_at_the_pubrec(pubcomp):
     assert excinfo.value.reason_code == "Quota exceeded"
 
 
+async def test_qos2_publish_accepted_in_its_pubrec_returns_the_mid():
+    """A PUBCOMP with a failure after a PUBREC with success is not a refusal.
+
+    The broker accepted the message in the PUBREC. It answers a PUBREL it does
+    not know with Packet identifier not found, for example after a reconnect
+    in which it lost the session.
+    """
+    answer = _acking_broker(paho.MQTTv5, pubrec=0x00, pubcomp=0x92)
+    async with _client_of(answer, paho.MQTTv5) as client:
+        mid = await asyncio.wait_for(client.asyncio_publish("t", b"x", qos=2), 5)
+    assert isinstance(mid, int)
+
+
 @pytest.mark.parametrize("qos", [1, 2])
 async def test_publish_with_a_success_code_returns_the_mid(qos):
     """No matching subscribers is not a failure."""
@@ -981,27 +1036,27 @@ async def test_publish_with_a_success_code_returns_the_mid(qos):
 
 
 @pytest.mark.parametrize(
-    ("operation", "error", "attribute"),
+    ("call", "error", "attribute"),
     [
-        ("subscribe", AsyncioMqttSubscribeError, "reason_codes"),
-        ("unsubscribe", AsyncioMqttUnsubscribeError, "reason_codes"),
-        ("publish", AsyncioMqttPublishError, "reason_code"),
+        (lambda c: c.asyncio_subscribe("t"), AsyncioMqttSubscribeError, "reason_codes"),
+        (
+            lambda c: c.asyncio_unsubscribe("t"),
+            AsyncioMqttUnsubscribeError,
+            "reason_codes",
+        ),
+        (
+            lambda c: c.asyncio_publish("t", b"x", qos=2),
+            AsyncioMqttPublishError,
+            "reason_code",
+        ),
     ],
+    ids=["subscribe", "unsubscribe", "publish"],
 )
-async def test_call_that_gets_no_answer_has_no_reason_code(operation, error, attribute):
+async def test_call_that_gets_no_answer_has_no_reason_code(call, error, attribute):
     """A call that fails because the client disconnected has no reason code."""
-    answer = _acking_broker(paho.MQTTv5)  # No SUBACK or UNSUBACK.
-    calls = {
-        "subscribe": lambda c: c.asyncio_subscribe("t", qos=1),
-        "unsubscribe": lambda c: c.asyncio_unsubscribe("t"),
-        "publish": lambda c: c.asyncio_publish("t", b"x", qos=2),
-    }
-
-    def no_pubrec(first_byte: int, body: bytes) -> bytes:
-        return b"" if first_byte & 0xF0 == 0x30 else answer(first_byte, body)
-
-    async with _client_of(no_pubrec, paho.MQTTv5) as client:
-        task = asyncio.create_task(calls[operation](client))
+    answer = _acking_broker(paho.MQTTv5, pubrec=None)  # Acks only CONNECT.
+    async with _client_of(answer, paho.MQTTv5) as client:
+        task = asyncio.create_task(call(client))
         await _wait_until(lambda: bool(client._pending_calls))
         client.disconnect()
         with pytest.raises(error) as excinfo:
@@ -1011,10 +1066,7 @@ async def test_call_that_gets_no_answer_has_no_reason_code(operation, error, att
 
 async def test_connect_that_is_not_established_has_no_reason_code():
     """asyncio_connect that fails because the client disconnected has no code."""
-
-    def no_connack(first_byte: int, body: bytes) -> bytes:
-        return b""
-
+    no_connack = _acking_broker(paho.MQTTv311, connack=None)
     async with _fake_broker(no_connack) as port, AsyncioPahoClient() as client:
         task = asyncio.create_task(client.asyncio_connect("127.0.0.1", port))
         await _wait_until(lambda: bool(client._pending_calls))
@@ -1038,10 +1090,7 @@ async def test_refused_connect_disconnects_without_the_refusal(monkeypatch):
         return disconnect(self, *args, **kwargs)
 
     monkeypatch.setattr(paho.Client, "disconnect", spy)
-
-    def answer(first_byte: int, body: bytes) -> bytes:
-        return b"\x20\x03\x00\x87\x00" if first_byte == 0x10 else b""
-
+    answer = _acking_broker(paho.MQTTv5, connack=0x87)
     properties = Properties(PacketTypes.CONNECT)
     properties.SessionExpiryInterval = 60
     client = AsyncioPahoClient(protocol=paho.MQTTv5)

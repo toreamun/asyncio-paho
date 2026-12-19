@@ -32,6 +32,8 @@ from paho.mqtt.subscribeoptions import SubscribeOptions
 TopicList = List[Union[str, int]]
 if TYPE_CHECKING:
     SocketCallback = Callable[[paho.Client, Any, Any], None]
+
+
 _CALLBACK_API_VERSION_NOT_SUPPORTED = (
     "asyncio-paho supports only CallbackAPIVersion.VERSION2 (the default). "
     'See "Upgrading from 0.7" in the README: '
@@ -117,30 +119,25 @@ class AsyncioMqttPublishError(RuntimeError):
         self.reason_code = reason_code
 
 
-class AsyncioMqttSubscribeError(RuntimeError):
+class _AckError(RuntimeError):
+    """A SUBSCRIBE or UNSUBSCRIBE that the broker refused, or did not ack."""
+
+    def __init__(self, message: str, reason_codes: list[ReasonCode] | None = None):
+        """Initialize the error.
+
+        reason_codes are the codes of the SUBACK or UNSUBACK, one for each
+        topic, when it refused a topic. None when there was no ack.
+        """
+        super().__init__(message)
+        self.reason_codes = reason_codes
+
+
+class AsyncioMqttSubscribeError(_AckError):
     """The subscription was refused by the broker, or not acknowledged."""
 
-    def __init__(self, message: str, reason_codes: list[ReasonCode] | None = None):
-        """Initialize AsyncioMqttSubscribeError.
 
-        reason_codes are the codes of the SUBACK, one for each topic, when it
-        refused a topic. None when there was no SUBACK.
-        """
-        super().__init__(message)
-        self.reason_codes = reason_codes
-
-
-class AsyncioMqttUnsubscribeError(RuntimeError):
+class AsyncioMqttUnsubscribeError(_AckError):
     """The unsubscription was refused by the broker, or not acknowledged."""
-
-    def __init__(self, message: str, reason_codes: list[ReasonCode] | None = None):
-        """Initialize AsyncioMqttUnsubscribeError.
-
-        reason_codes are the codes of the UNSUBACK, one for each topic, when it
-        refused a topic. None when there was no UNSUBACK.
-        """
-        super().__init__(message)
-        self.reason_codes = reason_codes
 
 
 class _PendingCall:
@@ -405,9 +402,14 @@ class AsyncioPahoClient(paho.Client):
         # Writes that the user, or Paho after a CONNACK, starts with
         # loop_write() are not told apart.
         #
-        # A QoS 2 message refused in its PUBREC was answered then.
+        # Only a PUBACK refuses here. A QoS 2 message refused in its PUBREC
+        # was answered then, and Paho still sends PUBREL. A PUBCOMP with a
+        # failure, such as Packet identifier not found after a reconnect in
+        # which the broker lost the session, follows a PUBREC that accepted
+        # the message. Paho removes the message after this callback.
         if not self._writing:
-            if reason_code.is_failure:
+            message = self._out_messages.get(mid) if reason_code.is_failure else None
+            if message is not None and message.qos == 1:
                 self._refuse_publish(mid, reason_code)
             else:
                 self._answer(("publish", mid), mid)
@@ -679,10 +681,12 @@ class AsyncioPahoClient(paho.Client):
         published: a QoS 0 message that was not sent when the connection was
         lost, or a QoS 1 or 2 message that was not acknowledged when the client
         disconnected or stopped reconnecting. QoS 1 and 2 messages are sent
-        again after a reconnect. Also raises it at once after the client
-        disconnected or stopped reconnecting, until it connects again, and if
-        the client is not connected; Paho then still sends a QoS 1 or 2 message
-        when the client connects. As Paho's publish(), raises ValueError if the
+        again after a reconnect, and a QoS 1 or 2 message published while the
+        client is not connected is sent when it connects: the call waits for
+        that, or until the client disconnects, also when the context exits.
+        Also raises it at once after the client disconnected or stopped
+        reconnecting, until it connects again, and for a QoS 0 message when the
+        client is not connected. As Paho's publish(), raises ValueError if the
         message queue is full, and RuntimeError if Paho did not accept the
         message for another reason.
         """
@@ -694,15 +698,20 @@ class AsyncioPahoClient(paho.Client):
 
         info = super().publish(topic, payload, qos, retain, properties)
         mid: int = info.mid
+        call_info: paho.MQTTMessageInfo | None = info
         if info.rc == paho.MQTT_ERR_NO_CONN:
-            raise AsyncioMqttPublishError(
-                f"Message {mid} was not published: the client is not connected"
-            )
-
-        # Raises if Paho did not accept the message, e.g. when its queue is full.
-        if info.is_published():
+            if qos == 0:
+                raise AsyncioMqttPublishError(
+                    f"Message {mid} was not published: the client is not connected"
+                )
+            # Paho keeps the message and sends it when the client connects.
+            # Its info raises on is_published(), also when it is published.
+            call_info = None
+        elif info.is_published():
+            # Raises if Paho did not accept the message, e.g. when its queue is
+            # full.
             return mid
-        if qos == 0:
+        elif qos == 0:
             # Answered in _answer_written_qos0(). QoS 1 and 2 in on_publish.
             self._unwritten_qos0.pop(mid, None)  # Last, if the mid is reused.
             self._unwritten_qos0[mid] = info
@@ -712,7 +721,7 @@ class AsyncioPahoClient(paho.Client):
                 f"Message {mid} was not confirmed as published: {reason}"
             ),
             resendable=qos > 0,
-            info=info,
+            info=call_info,
         )
 
         # Paho does not keep QoS 0 messages, and may give one the mid of a QoS
@@ -737,19 +746,21 @@ class AsyncioPahoClient(paho.Client):
                 del self._pending_calls[key]
 
     def _answer(self, key: tuple[str, int], result: Any) -> None:
+        """Answer the call waiting under key, with a result or an exception."""
         call = self._pending_calls.get(key)
-        if call is not None and not call.future.done():
+        if call is None or call.future.done():
+            return
+        if isinstance(result, BaseException):
+            call.future.set_exception(result)
+        else:
             call.future.set_result(result)
 
     def _refuse_publish(self, mid: int, reason_code: ReasonCode) -> None:
         """Fail the asyncio_publish call of a message the broker refused."""
-        call = self._pending_calls.get(("publish", mid))
-        if call is not None and not call.future.done():
-            call.future.set_exception(
-                AsyncioMqttPublishError(
-                    f"Message {mid} was refused: {reason_code}", reason_code
-                )
-            )
+        error = AsyncioMqttPublishError(
+            f"Message {mid} was refused: {reason_code}", reason_code
+        )
+        self._answer(("publish", mid), error)
 
     def _fail_pending(
         self, reason: str, keep_resendable: bool = False, kind: str | None = None
@@ -803,10 +814,6 @@ class AsyncioPahoClient(paho.Client):
         self._check_callback_not_hidden("on_subscribe")
         _check_topics_not_empty(topic)
         _, mid = super().subscribe(topic, qos, options, properties)
-        if mid is None:
-            raise AsyncioMqttSubscribeError(
-                "SUBSCRIBE was not sent: the client is not connected"
-            )
         return await self._wait_for_ack(mid, AsyncioMqttSubscribeError, "SUBSCRIBE")
 
     async def asyncio_unsubscribe(
@@ -828,24 +835,23 @@ class AsyncioPahoClient(paho.Client):
         self._check_callback_not_hidden("on_unsubscribe")
         _check_topics_not_empty(topic)
         _, mid = super().unsubscribe(topic, properties)
-        if mid is None:
-            raise AsyncioMqttUnsubscribeError(
-                "UNSUBSCRIBE was not sent: the client is not connected"
-            )
         return await self._wait_for_ack(mid, AsyncioMqttUnsubscribeError, "UNSUBSCRIBE")
 
     async def _wait_for_ack(
         self,
-        mid: int,
-        error: type[AsyncioMqttSubscribeError | AsyncioMqttUnsubscribeError],
+        mid: int | None,
+        error: type[_AckError],
         request: str,
     ) -> list[ReasonCode]:
         """Wait for the ack of a request, and return its reason codes.
 
-        Raise error if the ack refuses a topic, or will not arrive: Paho does
-        not send SUBSCRIBE or UNSUBSCRIBE again after a reconnect, so the ack
-        will not arrive once the connection is lost.
+        mid is None when Paho did not send the request: the client is not
+        connected. Raise error then, and if the ack refuses a topic or will not
+        arrive: Paho does not send SUBSCRIBE or UNSUBSCRIBE again after a
+        reconnect, so the ack will not arrive once the connection is lost.
         """
+        if mid is None:
+            raise error(f"{request} was not sent: the client is not connected")
         call = _PendingCall(
             self._event_loop.create_future(),
             lambda reason: error(f"{request} {mid} was not acknowledged: {reason}"),
@@ -878,6 +884,7 @@ class AsyncioPahoClient(paho.Client):
         pubrec = _packet.decode_pubrec(
             self._in_packet["command"], self._in_packet["packet"], self._protocol
         )
+        # Without Paho's lock: Paho runs on the event loop's thread only.
         if pubrec.reason.is_failure and pubrec.mid in self._out_messages:
             self._refuse_publish(pubrec.mid, pubrec.reason)
         return super()._handle_pubrec()
@@ -919,14 +926,23 @@ class AsyncioPahoClient(paho.Client):
         # This is the connect that connect_async() asked the task for.
         self._is_connect_async = False
         self._start_delivering()
+        failed = True
         try:
             result = super().reconnect()
+            failed = False
         finally:
             # Also when Paho raised after it opened the socket, e.g. in the
             # user's on_socket_open: _sock_close() then removes the reader.
             sock = self._socket()
             if sock is not None:
                 self._on_socket_opened(sock)
+            elif failed and (
+                self._loop_misc_task is None or self._loop_misc_task.done()
+            ):
+                # Called on a stopped client, and nothing tries again: as
+                # after a failed connect(), calls fail instead of waiting.
+                self._stopped_reason = "the connection failed"
+                self._fail_pending(self._stopped_reason)
         return result
 
     def _socket(self) -> Any:
