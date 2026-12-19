@@ -791,9 +791,146 @@ async def test_publish_waiting_for_a_connect_fails_when_the_client_exits():
     async with client:
         publish = asyncio.create_task(client.asyncio_publish("a/b", b"x", qos=1))
         await asyncio.sleep(0.1)
-    with pytest.raises(AsyncioMqttPublishError) as excinfo:
+    with pytest.raises(AsyncioMqttPublishError, match="disconnected") as excinfo:
         await asyncio.wait_for(publish, 5)
     assert excinfo.value.reason_code is None
+
+
+async def test_publish_waiting_for_a_connect_fails_when_the_first_connect_fails():
+    """Nothing tries again after a failed asyncio_connect(): the call fails.
+
+    So do later calls, until the client connects.
+    """
+    async with AsyncioPahoClient() as client:
+        publish = asyncio.create_task(client.asyncio_publish("t", b"x", qos=1))
+        await asyncio.sleep(0.05)
+        assert not publish.done()
+        with pytest.raises(ConnectionRefusedError):
+            await asyncio.wait_for(
+                client.asyncio_connect("127.0.0.1", _unused_port()), 5
+            )
+        with pytest.raises(AsyncioMqttPublishError, match="stopped reconnecting") as e:
+            await asyncio.wait_for(publish, 5)
+        assert e.value.reason_code is None
+        with pytest.raises(AsyncioMqttPublishError, match="stopped reconnecting"):
+            await asyncio.wait_for(client.asyncio_publish("t", b"x", qos=1), 5)
+
+
+async def test_publish_waiting_for_a_connect_fails_when_a_blocking_connect_fails():
+    async with AsyncioPahoClient() as client:
+        publish = asyncio.create_task(client.asyncio_publish("t", b"x", qos=1))
+        await asyncio.sleep(0.05)
+        assert not publish.done()
+        with pytest.raises(ConnectionRefusedError):
+            client.connect("127.0.0.1", _unused_port())
+        with pytest.raises(AsyncioMqttPublishError, match="connection failed") as e:
+            await asyncio.wait_for(publish, 5)
+        assert e.value.reason_code is None
+
+
+@pytest.mark.parametrize("ignore_connect_error", [False, True])
+async def test_publish_waiting_for_a_connect_fails_when_the_broker_refuses_it(
+    ignore_connect_error: bool,
+):
+    """The refusal of the CONNACK is not the message's: no reason code."""
+    broker = _acking_broker(paho.MQTTv5, connack=0x87)
+    async with (
+        _fake_broker(broker) as port,
+        AsyncioPahoClient(protocol=paho.MQTTv5, reconnect_on_failure=False) as client,
+    ):
+        publish = asyncio.create_task(client.asyncio_publish("t", b"x", qos=1))
+        await asyncio.sleep(0.05)
+        assert not publish.done()
+        connect = client.asyncio_connect(
+            "127.0.0.1", port, ignore_connect_error=ignore_connect_error
+        )
+        if ignore_connect_error:
+            assert await asyncio.wait_for(connect, 5) == "Not authorized"
+        else:
+            with pytest.raises(AsyncioMqttAuthError):
+                await asyncio.wait_for(connect, 5)
+        with pytest.raises(AsyncioMqttPublishError, match="connection was lost") as e:
+            await asyncio.wait_for(publish, 5)
+        assert e.value.reason_code is None
+
+
+async def test_qos1_publish_before_connect_refused_in_its_puback_raises():
+    broker = _acking_broker(paho.MQTTv5, puback=0x97)
+    async with (
+        _fake_broker(broker) as port,
+        AsyncioPahoClient(protocol=paho.MQTTv5) as client,
+    ):
+        publish = asyncio.create_task(client.asyncio_publish("t", b"x", qos=1))
+        await asyncio.sleep(0.05)
+        assert not publish.done()
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        with pytest.raises(AsyncioMqttPublishError, match="refused") as e:
+            await asyncio.wait_for(publish, 5)
+        assert e.value.reason_code == "Quota exceeded"
+
+
+@pytest.mark.parametrize("reconnect_on_failure", [True, False])
+async def test_publish_after_a_lost_connection(reconnect_on_failure: bool):
+    """Published when the connection is lost: sent after the reconnect.
+
+    The call fails if the client does not reconnect.
+    """
+    async with (
+        _fake_broker(_acking_broker(paho.MQTTv5)) as port,
+        AsyncioPahoClient(
+            protocol=paho.MQTTv5, reconnect_on_failure=reconnect_on_failure
+        ) as client,
+    ):
+        client.reconnect_delay_set(0, 1)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        client._sock_close()  # The connection is lost.
+        publish = client.asyncio_publish("t", b"x", qos=2)
+        if reconnect_on_failure:
+            assert isinstance(await asyncio.wait_for(publish, 5), int)
+        else:
+            with pytest.raises(AsyncioMqttPublishError, match="stopped reconnecting"):
+                await asyncio.wait_for(publish, 5)
+
+
+@pytest.mark.parametrize("reconnect_on_failure", [True, False])
+async def test_publish_in_flight_when_the_connection_is_lost(
+    reconnect_on_failure: bool,
+):
+    """A QoS 2 message waiting for its PUBREC waits through a reconnect.
+
+    The broker never sends the PUBREC, so the call waits until the client
+    disconnects. It fails when the connection is lost if the client does not
+    reconnect.
+    """
+    broker = _acking_broker(paho.MQTTv5, pubrec=None)
+    async with (
+        _fake_broker(broker) as port,
+        AsyncioPahoClient(
+            protocol=paho.MQTTv5, reconnect_on_failure=reconnect_on_failure
+        ) as client,
+    ):
+        client.reconnect_delay_set(0, 1)
+        await asyncio.wait_for(client.asyncio_connect("127.0.0.1", port), 5)
+        connected = asyncio.Event()
+        client.asyncio_listeners.add_on_connect(lambda *args: _set(connected))
+        publish = asyncio.create_task(client.asyncio_publish("t", b"x", qos=2))
+        await asyncio.sleep(0.05)
+        assert not publish.done()
+        client._sock_close()  # The connection is lost.
+        if reconnect_on_failure:
+            await asyncio.wait_for(connected.wait(), 5)
+            await asyncio.sleep(0.05)
+            assert not publish.done()
+            client.disconnect()
+            with pytest.raises(AsyncioMqttPublishError, match="disconnected"):
+                await asyncio.wait_for(publish, 5)
+        else:
+            with pytest.raises(AsyncioMqttPublishError, match="connection was lost"):
+                await asyncio.wait_for(publish, 5)
+
+
+async def _set(event: asyncio.Event) -> None:
+    event.set()
 
 
 async def test_publish_after_a_failed_manual_reconnect_raises():
