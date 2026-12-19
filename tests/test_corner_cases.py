@@ -1336,7 +1336,7 @@ async def test_listener_that_fails_when_called_is_logged_and_others_run(
         )
         # One callback per filter, so filters that all match the topic.
         filters = (topic, "asyncio-paho/test/+", f"{topic}/#", "asyncio-paho/#")
-        for sub, listener in zip(filters, callbacks):
+        for sub, listener in zip(filters, callbacks, strict=True):
             if add == "message_callback_add":
                 listeners.message_callback_add(sub, listener)
             else:
